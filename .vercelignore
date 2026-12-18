@@ -1,0 +1,12 @@
+# CLI deploys upload the whole repository (the API function needs api/ and core/); Vercel builds from web/.
+# Local-only files stay behind: secrets, the downloaded embedding model and SQLite data, installs and build output.
+.env
+.env.*
+!.env.example
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+api/data
+web/dist
