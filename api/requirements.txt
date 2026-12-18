@@ -1,0 +1,19 @@
+# CodeLens API (standalone deployment). The shared core comes from core/py-core (a pinned submodule).
+# Versions match the portfolio backend's requirements.txt.
+fastapi==0.162.2
+uvicorn[standard]==0.54.0
+pydantic-settings==2.16.2
+slowapi==0.1.10
+httpx==0.28.1
+anthropic==2.6.0
+langchain-core==1.7.6
+langchain-groq==1.1.3
+langchain-ollama==1.1.0
+psycopg[binary]==3.3.2
+truststore==0.10.5
+# Sign-in: checks Neon Auth tokens (Ed25519) against the project's public keys
+pynacl==1.6.2
+# Search: local embeddings (ONNX, no API) + BM25
+fastembed==0.9.1
+rank-bm25==0.2.2
+numpy==2.5.4

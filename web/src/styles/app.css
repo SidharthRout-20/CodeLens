@@ -1,0 +1,7 @@
+/* CodeLens's own site: Tailwind, then the shared design system and light theme (core/web-core). */
+@import 'tailwindcss';
+@import '../../../core/web-core/src/styles/core.css';
+@import '../../../core/web-core/src/styles/theme-light.css';
+
+@source '..';
+@source '../../../core/web-core/src';

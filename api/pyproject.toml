@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codelens"
+version = "1.0.0"
+description = "CodeLens's API: onboard onto a public GitHub repository without a KT session."
+requires-python = ">=3.12"
+dependencies = [
+    "appcore",  # core/py-core (the shared core, a pinned submodule)
+    "fastapi>=0.162",
+    "fastembed>=0.9",
+    "httpx>=0.28",
+    "numpy>=2.5",
+    "rank-bm25>=0.2.2",
+    "uvicorn[standard]>=0.54",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

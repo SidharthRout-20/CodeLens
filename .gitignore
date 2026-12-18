@@ -1,0 +1,29 @@
+# Secrets: only the examples are kept
+.env
+.env.*
+!.env.example
+
+# Python
+.venv/
+**/__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.ruff_cache/
+
+# Local data (SQLite stores, the embedding model cache)
+api/data/
+
+# Web
+web/node_modules/
+web/dist/
+coverage/
+*.log
+
+# Vercel CLI link
+.vercel/
+
+# Editors and OS
+.idea/
+.DS_Store
+Thumbs.db

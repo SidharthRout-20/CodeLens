@@ -1,0 +1,30 @@
+# The API function's dependencies (web/api/index.py). Vercel installs them from the project's root directory (web/)
+# with uv. The pins mirror api/requirements.txt; the shared core and CodeLens's API come from this repository
+# (tool.uv.sources).
+[project]
+name = "codelens-web-api"
+version = "1.0.0"
+requires-python = ">=3.12"
+dependencies = [
+    "fastapi==0.162.2",
+    "uvicorn[standard]==0.54.0",
+    "pydantic-settings==2.16.2",
+    "slowapi==0.1.10",
+    "httpx==0.28.1",
+    "anthropic==2.6.0",
+    "langchain-core==1.7.6",
+    "langchain-groq==1.1.3",
+    "langchain-ollama==1.1.0",
+    "psycopg[binary]==3.3.2",
+    "truststore==0.10.5",
+    "pynacl==1.6.2",
+    "fastembed==0.9.1",
+    "rank-bm25==0.2.2",
+    "numpy==2.5.4",
+    "appcore",
+    "codelens",
+]
+
+[tool.uv.sources]
+appcore = { path = "../core/py-core" }
+codelens = { path = "../api" }
