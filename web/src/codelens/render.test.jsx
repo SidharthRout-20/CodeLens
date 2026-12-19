@@ -2,6 +2,7 @@ import { createElement as h } from 'react'
 import { renderToString } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { __test__ as C } from './CodeLensApp'
+import { __test__ as Router } from './RouterPage'
 
 const stages = [{ stage: 'download', detail: 'a/b', done: true }, { stage: 'read', detail: '0.1 MB', done: true }, { stage: 'chunk', detail: '13 files', done: false }]
 const found = { repo: 'expressjs/morgan', event: 'preview', files: 13, lines: 2400, languages: [{ name: 'javascript', share: 80 }], folders: ['test', '(root)'], sample: ['index.js', 'test/a.js'], title: 'morgan' }
@@ -90,5 +91,27 @@ describe('the router page renders', async () => {
     expect(table).toContain('Not on the free tier')
     expect(table).toContain('Only for safety')
     expect(renderToString(h(R.Models, { policy: { provider: 'anthropic', routed: false } }))).toContain('anthropic')
+  })
+})
+
+describe('ways around CodeLens', () => {
+  it('the header always offers Home and the router page, marking where you are', () => {
+    const home = renderToString(h(C.HeaderNav, { path: '/codelens' }))
+    expect(home).toContain('href="/codelens"')
+    expect(home).toContain('href="/codelens/router"')
+    expect(home).toMatch(/aria-current="page"[^>]*>.*Home/s)
+    expect(renderToString(h(C.HeaderNav, { path: '/codelens/abc123' }))).not.toContain('aria-current')
+  })
+  it('a big-repo note only when source files were really left out', () => {
+    expect(C.partial({ partial: true, source_files: 15, searchable_source: 15 })).toBe(false)
+    expect(C.partial({ partial: true, source_files: 400, searchable_source: 250 })).toBe(true)
+    expect(C.partial(null)).toBe(false)
+  })
+  it('calls per day covers the whole window, quiet days as zero', () => {
+    const days = Router.fillDays([{ day: '2026-12-17', calls: 3, ok: 3, fallbacks: 0 }], 7)
+    expect(days).toHaveLength(7)
+    expect(days.find((d) => d.day === '2026-12-17').calls).toBe(3)
+    expect(days.filter((d) => d.calls === 0)).toHaveLength(6)
+    expect(new Set(days.map((d) => d.day)).size).toBe(7)
   })
 })

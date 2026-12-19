@@ -6,11 +6,11 @@
  * hand over (a score with evidence, risks, a meeting plan, starter files) → ask anything, with answers that cite the
  * exact files and lines. A pack has its own link, so a team can hand it to every new joiner.
  */
-import { ArrowLeft, ArrowRight, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, CircleX, Code2, Copy, Download, ExternalLink, FileText, FolderGit2, MessageSquareCode, Printer, Route as RouteIcon, Send, ShieldCheck, Sparkles, Terminal, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, CircleX, Code2, Copy, Download, ExternalLink, FileText, FolderGit2, House, MessageSquareCode, Printer, Route as RouteIcon, Send, ShieldCheck, Sparkles, Terminal, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
-import { navigate, usePath } from '@appcore/web/router'
+import { Link, navigate, usePath } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, ProductShell, Spinner } from '@appcore/web/ui'
 import { errorText, get, post, streamPost } from '../http'
 import RouterPage from './RouterPage'
@@ -42,6 +42,12 @@ const CHAPTERS = [
 
 const blobUrl = (r, path, start, end) => `${r.url}/blob/HEAD/${path}${start ? `#L${start}${end ? `-L${end}` : ''}` : ''}`
 const ROUTER = `${BASE}/router` // the router observatory (RouterPage.jsx); repo ids are hex, so it never clashes
+const chapterFromHash = () => {
+  const h = typeof location === 'undefined' ? '' : location.hash.slice(1)
+  return CHAPTERS.some((c) => c.id === h) ? h : CHAPTERS[0].id
+}
+/** Say a big repo was only partly searched only when some source files really were left out. */
+const partial = (c) => !!c?.partial && (c.searchable_source ?? c.searchable ?? 0) < (c.source_files ?? 0)
 const repoIdFrom = (path) => (path.startsWith(`${BASE}/`) ? path.slice(BASE.length + 1).match(/^[\w-]+/)?.[0] ?? null : null)
 
 export default function CodeLensApp() {
@@ -49,9 +55,28 @@ export default function CodeLensApp() {
   const router = path === ROUTER || path.startsWith(`${ROUTER}/`)
   const id = router ? null : repoIdFrom(path)
   return (
-    <ProductShell name="CodeLens" tagline="Onboard onto any codebase in a week, without waiting for KT sessions" icon={Code2}>
+    <ProductShell name="CodeLens" tagline="Onboard onto any codebase in a week, without waiting for KT sessions" icon={Code2} right={<HeaderNav path={path} />}>
       <Boundary key={router ? 'router' : (id ?? 'start')}>{router ? <RouterPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
     </ProductShell>
+  )
+}
+
+/** Always a way home, from any pack, and to the router page. Labels give way to icons on small screens. */
+function HeaderNav({ path }) {
+  const items = [
+    { to: BASE, label: 'Home', icon: House, active: path === BASE || path === `${BASE}/` },
+    { to: ROUTER, label: 'Model router', icon: RouteIcon, active: path === ROUTER || path.startsWith(`${ROUTER}/`) },
+  ]
+  return (
+    <nav aria-label="CodeLens" className="flex items-center gap-1">
+      {items.map(({ to, label, icon: Icon, active }) => (
+        <Link key={to} to={to} aria-label={label} aria-current={active ? 'page' : undefined} title={label}
+          className={`flex h-8 items-center gap-1.5 rounded-lg border px-2 text-[12.5px] transition ${active ? 'border-white/15 bg-white/[0.06] text-white' : 'border-transparent text-ink-300 hover:border-white/10 hover:text-white'}`}>
+          <Icon className="size-4" />
+          <span className="hidden sm:inline">{label}</span>
+        </Link>
+      ))}
+    </nav>
   )
 }
 
@@ -167,7 +192,7 @@ function WhatYouGet() {
   return (
     <section>
       <p className="mb-3 text-center text-[13px] font-semibold text-ink-300">What a new joiner gets, in about a minute</p>
-      <ol className="grid gap-2 sm:grid-cols-3 lg:grid-cols-6">
+      <ol className="grid gap-2 sm:grid-cols-2 lg:grid-cols-3">
         {CHAPTERS.map((c, i) => {
           const Icon = c.icon
           return (
@@ -333,7 +358,8 @@ function PackView({ id }) {
   const [repo, setRepo] = useState(null)
   const [pack, setPack] = useState(null)
   const [error, setError] = useState(null)
-  const [chapter, setChapter] = useState('overview')
+  // The open chapter lives in the URL (#ready), so a refresh keeps it and a shared link opens on it.
+  const [chapter, setChapter] = useState(() => chapterFromHash())
   const [file, setFile] = useState(null) // { path, start, end } open in the code viewer
   const [copied, setCopied] = useState(false)
 
@@ -345,8 +371,20 @@ function PackView({ id }) {
     get(`/api/code/repos/${id}`).then((r) => { setRepo(r); loadPack() }).catch((e) => setError(errorText(e)))
   }, [id, loadPack])
 
+  const tabs = useRef(null)
+  // On narrow screens the chapter bar scrolls: keep the open chapter in view (a deep link may open on the last one).
+  // Braces matter: newer browsers return a Promise from scrollIntoView, and React must not get it back as a clean-up.
+  useEffect(() => {
+    tabs.current?.querySelector('[aria-current="step"]')?.scrollIntoView({ block: 'nearest', inline: 'center' })
+  }, [chapter, repo])
+  useEffect(() => {
+    const sync = () => setChapter(chapterFromHash())
+    window.addEventListener('hashchange', sync)
+    return () => window.removeEventListener('hashchange', sync)
+  }, [])
   const go = (c) => {
     setChapter(c)
+    window.history.replaceState(null, '', c === CHAPTERS[0].id ? location.pathname : `#${c}`)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const share = () => void navigator.clipboard.writeText(location.href).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800) })
@@ -354,28 +392,31 @@ function PackView({ id }) {
   if (error && !repo) return <div className="mx-auto max-w-md py-10"><ErrorNote message={error} /><BackLink /></div>
   if (!repo) return <Spinner label="Opening the onboarding pack…" />
   const index = CHAPTERS.findIndex((c) => c.id === chapter)
+  const prev = CHAPTERS[index - 1]
   const next = CHAPTERS[index + 1]
   const open = (path, start, end) => setFile({ path, start, end })
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center gap-3">
+      <div className="space-y-2">
         <BackLink />
-        <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
-          <h1 className="truncate text-[22px] font-semibold text-white">{repo.owner}/{repo.name}</h1>
-          <p className="text-[12.5px] text-ink-400">Onboarding pack · {repo.files.length} files · {Object.keys(repo.languages).slice(0, 3).join(', ')}</p>
-          {repo.coverage?.partial && (
-            <p className="mt-1 text-[12.5px] text-amber-300">
-              Big repository: answers search {repo.coverage.searchable_source ?? repo.coverage.searchable} of at least {repo.coverage.source_files} source files, source code before tests and docs.
-            </p>
-          )}
+        <div className="flex flex-wrap items-center gap-3">
+          <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
+            <h1 className="truncate text-[22px] font-semibold text-white">{repo.owner}/{repo.name}</h1>
+            <p className="text-[12.5px] text-ink-400">Onboarding pack · {repo.files.length} files · {Object.keys(repo.languages).slice(0, 3).join(', ')}</p>
+            {partial(repo.coverage) && (
+              <p className="mt-1 text-[12.5px] text-amber-300">
+                Big repository: answers search {repo.coverage.searchable_source ?? repo.coverage.searchable} of at least {repo.coverage.source_files} source files, source code before tests and docs.
+              </p>
+            )}
+          </div>
+          <button type="button" onClick={share} className="chip">{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />} {copied ? 'Link copied' : 'Share with a new joiner'}</button>
+          <HandoverButton id={id} />
+          <a href={repo.url} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3.5" /> GitHub</a>
         </div>
-        <button type="button" onClick={share} className="chip">{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />} {copied ? 'Link copied' : 'Share with a new joiner'}</button>
-        <HandoverButton id={id} />
-        <a href={repo.url} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3.5" /> GitHub</a>
       </div>
 
-      <nav aria-label="Chapters" className="flex gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-ink-900/60 p-1">
+      <nav ref={tabs} aria-label="Chapters" className="flex gap-1 overflow-x-auto rounded-2xl border border-white/[0.07] bg-ink-900/60 p-1">
         {CHAPTERS.map((c, i) => (
           <button key={c.id} type="button" onClick={() => go(c.id)} aria-current={chapter === c.id ? 'step' : undefined}
             className={`flex shrink-0 items-center gap-2 rounded-xl px-3 py-2 text-[13px] font-medium transition ${chapter === c.id ? 'bg-white/[0.08] text-white' : 'text-ink-400 hover:text-white'}`}>
@@ -404,11 +445,18 @@ function PackView({ id }) {
         </AnimatePresence>
       )}
 
-      {next && (pack || chapter === 'ask' || chapter === 'ready') && (
-        <div className="flex justify-end">
-          <button type="button" onClick={() => go(next.id)} className={`inline-flex items-center gap-2 rounded-full bg-gradient-to-r ${ACCENT} px-5 py-2.5 text-[14px] font-semibold text-on-accent shadow-lg`}>
-            Next: {next.title} <ArrowRight className="size-4" />
-          </button>
+      {(pack || chapter === 'ask' || chapter === 'ready') && (
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {prev ? (
+            <button type="button" onClick={() => go(prev.id)} className="inline-flex items-center gap-1.5 rounded-full px-3 py-2 text-[13px] text-ink-400 hover:text-white">
+              <ArrowLeft className="size-4" /> {prev.title}
+            </button>
+          ) : <span />}
+          {next && (
+            <button type="button" onClick={() => go(next.id)} className={`inline-flex items-center gap-2 rounded-full bg-gradient-to-r ${ACCENT} px-5 py-2.5 text-[14px] font-semibold text-on-accent shadow-lg`}>
+              Next: {next.title} <ArrowRight className="size-4" />
+            </button>
+          )}
         </div>
       )}
       {file && <CodeViewer repo={repo} file={file} onClose={() => setFile(null)} />}
@@ -648,7 +696,7 @@ function ModuleMap({ modules }) {
 }
 
 function BackLink() {
-  return <button type="button" onClick={() => navigate(BASE)} className="inline-flex items-center gap-1 text-[12.5px] text-ink-400 hover:text-white"><ArrowLeft className="size-3.5" /> All repos</button>
+  return <button type="button" onClick={() => navigate(BASE)} className="inline-flex items-center gap-1 text-[12.5px] text-ink-400 hover:text-white"><ArrowLeft className="size-3.5" /> All onboarding packs</button>
 }
 
 function Section({ title, lead, children }) {
@@ -902,4 +950,4 @@ function CodeViewer({ repo, file, onClose }) {
   )
 }
 
-export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport }
+export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial }

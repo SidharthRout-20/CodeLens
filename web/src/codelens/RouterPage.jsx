@@ -108,7 +108,7 @@ function Stats({ stats }) {
           <ModelBars models={stats.models} />
         </Section>
         <Section title="Calls per day" lead="Hover a bar for the day's numbers.">
-          <PerDay days={stats.per_day} />
+          <PerDay days={fillDays(stats.per_day, stats.days)} />
         </Section>
       </div>
       <Section title="By feature" lead="Each CodeLens feature declares its task; the task sets how much reasoning the model needs.">
@@ -189,14 +189,26 @@ function ModelBars({ models }) {
   )
 }
 
+/** Every day of the window, quiet ones as zero, so the bars keep their place on the timeline (days are UTC). */
+function fillDays(rows, span) {
+  const n = Math.max(1, Math.min(30, Number(span) || rows.length || 1))
+  const byDay = new Map(rows.map((r) => [r.day, r]))
+  const last = rows.length ? new Date(`${rows.at(-1).day}T00:00:00Z`) : new Date()
+  const end = Math.max(Date.UTC(last.getUTCFullYear(), last.getUTCMonth(), last.getUTCDate()), Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()))
+  return Array.from({ length: n }, (_, i) => {
+    const day = new Date(end - (n - 1 - i) * 86400000).toISOString().slice(0, 10)
+    return byDay.get(day) ?? { day, calls: 0, ok: 0, fallbacks: 0 }
+  })
+}
+
 function PerDay({ days }) {
   const max = Math.max(1, ...days.map((d) => d.calls))
   return (
     <div>
       <div className="flex h-28 items-end gap-[2px] border-b border-white/10" role="img" aria-label={`Calls per day: ${days.map((d) => `${d.day} ${d.calls}`).join(', ')}`}>
         {days.map((d) => (
-          <div key={d.day} className="group relative flex h-full flex-1 items-end">
-            <div className="w-full rounded-t bg-[var(--viz-1)]" style={{ height: `${Math.max(3, (d.calls / max) * 100)}%` }} />
+          <div key={d.day} className="group relative flex h-full flex-1 items-end justify-center">
+            {d.calls > 0 ? <div className="w-full max-w-10 rounded-t bg-[var(--viz-1)]" style={{ height: `${Math.max(3, (d.calls / max) * 100)}%` }} /> : <div className="h-px w-full max-w-10 bg-white/10" />}
             <span role="tooltip" className="pointer-events-none absolute bottom-full left-1/2 z-10 mb-1 hidden -translate-x-1/2 rounded-lg border border-white/10 bg-ink-800 px-2 py-1 text-[11.5px] whitespace-nowrap text-ink-100 shadow-lg group-hover:block">
               {d.day}: {d.calls} calls, {d.ok} ok{d.fallbacks ? `, ${d.fallbacks} fell back` : ''}
             </span>
@@ -241,9 +253,14 @@ function RuledOut({ rows, never }) {
     <>
       {rows.length ? <RuleOutList rows={rows} /> : <p className="text-[13px] text-ink-400">Nothing beyond the standing rules below: every eligible model was available for every call.</p>}
       {never.length > 0 && (
-        <p className="mt-3 border-t border-white/[0.06] pt-2 text-[12px] text-ink-500">
-          Never eligible for CodeLens's requests: {never.map((n) => `${short(n.model)} (${n.reason})`).join('; ')}.
-        </p>
+        <details className="mt-3 border-t border-white/[0.06] pt-2 text-[12.5px]">
+          <summary className="cursor-pointer text-ink-400 hover:text-white">{never.length} model{never.length === 1 ? '' : 's'} never eligible for CodeLens's requests, and why</summary>
+          <ul className="mt-2 space-y-1">
+            {never.map((n) => (
+              <li key={n.model} className="flex items-start justify-between gap-3"><span className="shrink-0 text-ink-200" title={n.model}>{short(n.model)}</span><span className="min-w-0 text-right text-ink-500">{n.reason}</span></li>
+            ))}
+          </ul>
+        </details>
       )}
     </>
   )
@@ -454,4 +471,4 @@ function Section({ title, lead, children }) {
   )
 }
 
-export const __test__ = { Stats, Decision, Preview, Models, Tiles }
+export const __test__ = { Stats, Decision, Preview, Models, Tiles, fillDays }
