@@ -23,7 +23,7 @@ from appcore.llm.chat import ChatLLM, build_llm
 from appcore.logs import configure_logging
 from appcore.security import SecurityHeadersMiddleware, limiter
 from appcore.settings import database_hint
-from codelens import routerlog, service
+from codelens import metrics, routerlog, service
 from codelens.service import CodeService
 from codelens.settings import CodeLensSettings, get_settings
 
@@ -58,6 +58,7 @@ def create_app(
     # Every routed model call is kept with the reason it chose that model (routerlog.py: the router observatory).
     app.state.router_log = routerlog.RouterLog(store)
     set_call_sink(app.state.router_log.record)
+    app.state.steps = metrics.Steps(store)  # the launch funnel: steps of a visit, no cookies, nothing personal
     app.state.accounts = accounts_from(settings.neon_auth_base_url)  # None: sign-in off
 
     app.add_middleware(ErrorsAsJSON)  # inside CORS: even a crash answers with CORS headers
@@ -75,6 +76,7 @@ def create_app(
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.include_router(service.router)
     app.include_router(routerlog.router)
+    app.include_router(metrics.router)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

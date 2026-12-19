@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import { __test__ as C } from './CodeLensApp'
 import { __test__ as Router } from './RouterPage'
 import { failure } from '@appcore/web/http'
+import { __test__ as Metrics } from './MetricsPage'
 
 const stages = [{ stage: 'download', detail: 'a/b', done: true }, { stage: 'read', detail: '0.1 MB', done: true }, { stage: 'chunk', detail: '13 files', done: false }]
 const found = { repo: 'expressjs/morgan', event: 'preview', files: 13, lines: 2400, languages: [{ name: 'javascript', share: 80 }], folders: ['test', '(root)'], sample: ['index.js', 'test/a.js'], title: 'morgan' }
@@ -142,5 +143,28 @@ describe('limits are a countdown, never a dead end', () => {
     expect(html).toContain('Opens again in')
     expect(html).toContain('3 min')
     expect(html).toContain('Try again')
+  })
+})
+
+describe('the owner\'s funnel page', () => {
+  const funnel = [['visit', 'Visited', 10, 1], ['tried', 'Tried it', 6, 0.6], ['pack_viewed', 'Saw a pack', 5, 0.5], ['read_on', 'Read on', 3, 0.3], ['question_asked', 'Asked', 2, 0.2], ['handover_downloaded', 'Hand-over', 1, 0.1]]
+    .map(([step, label, count, of_visits]) => ({ step, label, count, of_visits }))
+  const data = {
+    days: 7, kept_days: 180, funnel,
+    sources: [{ source: 'linkedin', visits: 8, funnel }, { source: 'direct', visits: 2, funnel }],
+    per_day: [{ day: '2026-12-19', visits: 10, tried: 6, pack_viewed: 5, question_asked: 2 }],
+    other: { example_opened: 4, share_copied: 1, answer_shown: 2 },
+    details: { limit_shown: { daily_limit: 2 }, build_done: { new: 1, reused: 3 } },
+    caps: { today: { used: 3, limit: 15 }, month: { used: 9, limit: 60 } },
+  }
+  it('shows the funnel, the sources, the limits met and the caps', () => {
+    const html = renderToString(h(Metrics.Summary, { data }))
+    for (const text of ['Tried it', '60%', 'LinkedIn', "Today&#x27;s cap<!-- --> reached", '3<!-- --> of <!-- -->15<!-- --> used', '3<!-- --> reused']) expect(html).toContain(text)
+  })
+  it('an empty window says so', () => {
+    expect(renderToString(h(Metrics.Summary, { data: { ...data, funnel: funnel.map((x) => ({ ...x, count: 0, of_visits: null })) } }))).toContain('No visits counted')
+  })
+  it('asks for the key first', () => {
+    expect(renderToString(h(Metrics.Unlock, { error: null, onKey: () => {} }))).toContain('Owner only')
   })
 })

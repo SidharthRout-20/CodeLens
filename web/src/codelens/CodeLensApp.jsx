@@ -13,7 +13,9 @@ import Markdown from 'react-markdown'
 import { Link, navigate, usePath } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, ProductShell, Spinner } from '@appcore/web/ui'
 import { errorText, get, post, streamPost } from '../http'
+import MetricsPage from './MetricsPage'
 import RouterPage from './RouterPage'
+import { step as track } from './steps'
 
 const ACCENT = 'from-amber-500 via-orange-500 to-rose-500'
 const BASE = '/codelens'
@@ -42,6 +44,7 @@ const CHAPTERS = [
 
 const blobUrl = (r, path, start, end) => `${r.url}/blob/HEAD/${path}${start ? `#L${start}${end ? `-L${end}` : ''}` : ''}`
 const ROUTER = `${BASE}/router` // the router observatory (RouterPage.jsx); repo ids are hex, so it never clashes
+const METRICS = `${BASE}/metrics` // the launch funnel, owner only and linked from nowhere (MetricsPage.jsx)
 const chapterFromHash = () => {
   const h = typeof location === 'undefined' ? '' : location.hash.slice(1)
   return CHAPTERS.some((c) => c.id === h) ? h : CHAPTERS[0].id
@@ -59,10 +62,11 @@ const repoIdFrom = (path) => (path.startsWith(`${BASE}/`) ? path.slice(BASE.leng
 export default function CodeLensApp() {
   const path = usePath()
   const router = path === ROUTER || path.startsWith(`${ROUTER}/`)
-  const id = router ? null : repoIdFrom(path)
+  const metrics = path === METRICS
+  const id = router || metrics ? null : repoIdFrom(path)
   return (
     <ProductShell name="CodeLens" tagline="Onboard onto any codebase in a week, without waiting for KT sessions" icon={Code2} right={<HeaderNav path={path} />}>
-      <Boundary key={router ? 'router' : (id ?? 'start')}>{router ? <RouterPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
+      <Boundary key={router ? 'router' : metrics ? 'metrics' : (id ?? 'start')}>{router ? <RouterPage /> : metrics ? <MetricsPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
     </ProductShell>
   )
 }
@@ -164,24 +168,32 @@ function Start() {
   useEffect(() => void get('/api/code/repos').then(setRepos).catch(() => setRepos([])), [])
   useEffect(() => void post('/api/code/lookup', { urls: EXAMPLES.map((x) => x.url) }).then(setReady).catch(() => {}), [])
   const tryExample = (x) => {
+    track('tried')
+    track('example_opened', x.url.split('/').pop())
     if (ready[x.url]) return navigate(`${BASE}/${ready[x.url]}`)
     setUrl(x.url)
     void build(x.url)
   }
 
   const build = async (target) => {
+    track('tried')
+    track('build_started')
     setError(null)
     setStages([])
     setFound({ repo: target.trim().replace(/^https:\/\/github\.com\//, '') })
     const step = (stage, detail = '') => setStages((s) => [...(s ?? []).map((x) => ({ ...x, done: true })), { stage, detail, done: false }])
     try {
       let repo = null
+      let reused = false
       let failed = null
       await streamPost('/api/code/repos', { url: target.trim() }, (ev) => {
         if (ev.event === 'stage') step(String(ev.stage), String(ev.detail ?? ''))
         else if (ev.event === 'preview' || ev.event === 'found') setFound((f) => ({ ...f, ...ev }))
         else if (ev.event === 'progress') setFound((f) => ({ ...f, embedded: ev.done, total: ev.total }))
-        else if (ev.event === 'done') repo = ev.repo
+        else if (ev.event === 'done') {
+          repo = ev.repo
+          reused = !!ev.reused
+        }
         // Kept, not thrown: the shared SSE parser swallows errors thrown in this callback, which turned every
         // failure into the "too big" message below.
         else if (ev.event === 'error') failed = ev
@@ -191,10 +203,13 @@ function Start() {
       if (!repo) throw new Error('The server stopped before it finished reading this repository. It may be too big for the free server: try a smaller one, or one of the examples.')
       step('pack')
       await post(`/api/code/repos/${repo.id}/pack`).catch(() => null) // the pack page retries if this fails
+      track('build_done', reused ? 'reused' : 'new')
       navigate(`${BASE}/${repo.id}`)
     } catch (e) {
       setStages(null)
       setError(failureOf(e))
+      if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
+      else track('build_failed', e?.kind || 'error')
     }
   }
   const readyExamples = EXAMPLES.filter((x) => ready[x.url])
@@ -255,7 +270,9 @@ function Start() {
         </section>
       )}
       <WhatYouGet />
-      <p className="text-center text-[12px] text-ink-500">Public repositories only, up to 40 MB. Nothing is pushed to the repo; CodeLens only reads it.</p>
+      <p className="text-center text-[12px] text-ink-500">
+        Public repositories only, up to 40 MB. Nothing is pushed to the repo; CodeLens only reads it. Visits are counted without cookies or anything personal.
+      </p>
       <p className="text-center text-[12.5px]">
         <button type="button" onClick={() => navigate(ROUTER)} className="inline-flex items-center gap-1 text-ink-400 hover:text-white"><RouteIcon className="size-3.5" /> How CodeLens picks its AI model, and how that's going <ArrowRight className="size-3.5" /></button>
       </p>
@@ -441,10 +458,13 @@ function PackView({ id }) {
 
   const loadPack = useCallback(() => {
     setError(null)
-    post(`/api/code/repos/${id}/pack`).then(setPack).catch((e) => setError(failureOf(e)))
+    post(`/api/code/repos/${id}/pack`).then(setPack).catch((e) => {
+      setError(failureOf(e))
+      if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
+    })
   }, [id])
   useEffect(() => {
-    get(`/api/code/repos/${id}`).then((r) => { setRepo(r); loadPack() }).catch((e) => setError(failureOf(e)))
+    get(`/api/code/repos/${id}`).then((r) => { setRepo(r); track('pack_viewed'); loadPack() }).catch((e) => setError(failureOf(e)))
   }, [id, loadPack])
 
   const tabs = useRef(null)
@@ -459,11 +479,13 @@ function PackView({ id }) {
     return () => window.removeEventListener('hashchange', sync)
   }, [])
   const go = (c) => {
+    track('chapter_opened', c)
+    if (c !== CHAPTERS[0].id) track('read_on')
     setChapter(c)
     window.history.replaceState(null, '', c === CHAPTERS[0].id ? location.pathname : `#${c}`)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
-  const share = () => void navigator.clipboard.writeText(location.href).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800) })
+  const share = () => void navigator.clipboard.writeText(location.href).then(() => { track('share_copied'); setCopied(true); setTimeout(() => setCopied(false), 1800) })
 
   if (error && !repo) return <div className="mx-auto max-w-md py-10"><ErrorNote message={error.text} /><BackLink /></div>
   if (!repo) return <Spinner label="Opening the onboarding pack…" />
@@ -619,9 +641,9 @@ function HandoverButton({ id }) {
           <p className="px-3 pt-1 pb-2 text-[12px] text-ink-400">A file to hand to the next owner: the pack, the readiness check and its risks, the stack, settings, tests and CI read from the code, a meeting plan, and a checklist for what only you know.</p>
           {busy && <div className="px-3 py-2"><Spinner label="Putting it together…" /></div>}
           {error && <div className="px-1"><ErrorNote message={error} /></div>}
-          <button type="button" className={item} disabled={!doc} onClick={() => saveFile(doc.filename, doc.markdown, 'text/markdown;charset=utf-8')}><Download className="size-4" /> Markdown (.md) <span className="ml-auto text-[11px] text-ink-500">wikis, GitHub</span></button>
-          <button type="button" className={item} disabled={!doc} onClick={() => saveFile(doc.html_filename, doc.html, 'text/html;charset=utf-8')}><Download className="size-4" /> Web page (.html) <span className="ml-auto text-[11px] text-ink-500">opens anywhere</span></button>
-          <button type="button" className={item} disabled={!doc} onClick={print}><Printer className="size-4" /> Print or save as PDF</button>
+          <button type="button" className={item} disabled={!doc} onClick={() => { track('handover_downloaded', 'md'); saveFile(doc.filename, doc.markdown, 'text/markdown;charset=utf-8') }}><Download className="size-4" /> Markdown (.md) <span className="ml-auto text-[11px] text-ink-500">wikis, GitHub</span></button>
+          <button type="button" className={item} disabled={!doc} onClick={() => { track('handover_downloaded', 'html'); saveFile(doc.html_filename, doc.html, 'text/html;charset=utf-8') }}><Download className="size-4" /> Web page (.html) <span className="ml-auto text-[11px] text-ink-500">opens anywhere</span></button>
+          <button type="button" className={item} disabled={!doc} onClick={() => { track('handover_downloaded', 'print'); print() }}><Printer className="size-4" /> Print or save as PDF</button>
           <button type="button" className="mt-1 w-full rounded-xl px-3 py-1.5 text-[12px] text-ink-500 hover:text-white" onClick={() => setOpen(false)}>Close</button>
         </div>
       )}
@@ -945,11 +967,14 @@ function Ask({ repo, pack, open }) {
     setBusy(true)
     setQ('')
     setThread((t) => [...t, { q: text }])
+    track('question_asked')
     try {
       const res = await post(`/api/code/repos/${repo.id}/ask`, { question: text })
       setThread((t) => t.map((x, i) => (i === t.length - 1 ? { ...x, ...res } : x)))
+      track('answer_shown')
     } catch (e) {
       setThread((t) => t.map((x, i) => (i === t.length - 1 ? { ...x, error: failureOf(e) } : x)))
+      if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
     } finally {
       setBusy(false)
     }

@@ -14,6 +14,8 @@ import { useEffect, useState } from 'react'
 import { navigate } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, Spinner } from '@appcore/web/ui'
 import { errorText, get, post } from '../http'
+import { fillDays } from './days'
+import { step as track } from './steps'
 
 const BASE = '/codelens'
 const RANGES = [1, 7, 30]
@@ -38,6 +40,7 @@ const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: 'short', 
 const taskName = (t) => ({ 'codelens.ask': 'Answer a question', 'codelens.pack': 'Write the onboarding pack', 'codelens.tour': 'Plan the reading tour' })[t] ?? t
 
 export default function RouterPage() {
+  useEffect(() => track('router_viewed'), [])
   const [days, setDays] = useState(7)
   const [loaded, setLoaded] = useState(null) // the last answer; shown only while it matches the chosen range
   const stats = loaded?.days === days ? loaded : null
@@ -187,18 +190,6 @@ function ModelBars({ models }) {
       ))}
     </ul>
   )
-}
-
-/** Every day of the window, quiet ones as zero, so the bars keep their place on the timeline (days are UTC). */
-function fillDays(rows, span) {
-  const n = Math.max(1, Math.min(30, Number(span) || rows.length || 1))
-  const byDay = new Map(rows.map((r) => [r.day, r]))
-  const last = rows.length ? new Date(`${rows.at(-1).day}T00:00:00Z`) : new Date()
-  const end = Math.max(Date.UTC(last.getUTCFullYear(), last.getUTCMonth(), last.getUTCDate()), Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), new Date().getUTCDate()))
-  return Array.from({ length: n }, (_, i) => {
-    const day = new Date(end - (n - 1 - i) * 86400000).toISOString().slice(0, 10)
-    return byDay.get(day) ?? { day, calls: 0, ok: 0, fallbacks: 0 }
-  })
 }
 
 function PerDay({ days }) {
