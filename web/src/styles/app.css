@@ -5,3 +5,15 @@
 
 @source '..';
 @source '../../../core/web-core/src';
+
+/* Chart colours (the router page). One categorical blue, stepped per theme and validated against each surface
+   (dataviz validator: lightness, chroma and 3:1 contrast pass). Status colours always come with an icon and a word. */
+:root {
+  --viz-1: #338ced;
+  --viz-good: #0aac23;
+  --viz-warn: #fbb315;
+  --viz-bad: #dc3c3d;
+}
+:root[data-theme='light'] {
+  --viz-1: #257de0;
+}

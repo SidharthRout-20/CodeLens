@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 
 from codelens.identity import browser
@@ -305,6 +306,15 @@ def test_codelens_readiness_checks_with_evidence_and_never_shows_a_secret(app_cl
     assert "Hand-over readiness" in md and "AWS access key in `app/main.py:6`" in md and "```mermaid" in md
     numbers = [int(line.split(".", 1)[0][3:]) for line in md.splitlines() if line.startswith("## ")]
     assert numbers == list(range(1, len(numbers) + 1))  # sections numbered in order
+    # A formal document: its details, registers with IDs, tables to fill in and a sign-off, in both formats.
+    page = doc["html"]
+    assert f"HO-{repo['id'][:8].upper()}" in md and "| A-01 |" in md and "## " in md and "Sign-off" in md
+    for part in ("Document control", "Revision history", "Contents", "Risk register", "Action register",
+                 "Knowledge-transfer sessions", "Sign-off", 'counter(pages)', "@page"):  # fmt: skip
+        assert part in page, part
+    assert "R-01" in page and "AWS access key in app/main.py:6" in page and "badge p-High" in page
+    shown = [int(n) for n in re.findall(r"<h2><span class=no>(\d+)</span>", page)]
+    assert shown == list(range(1, len(shown) + 1)) and len(shown) >= 12  # numbered sections, in order
     assert c.get("/api/code/repos/nope/readiness").status_code == 404
 
 

@@ -18,11 +18,12 @@ from appcore import security
 from appcore.accounts import accounts_from
 from appcore.docstore import DocStore
 from appcore.errors import ErrorsAsJSON
+from appcore.llm import set_call_sink
 from appcore.llm.chat import ChatLLM, build_llm
 from appcore.logs import configure_logging
 from appcore.security import SecurityHeadersMiddleware, limiter
 from appcore.settings import database_hint
-from codelens import service
+from codelens import routerlog, service
 from codelens.service import CodeService
 from codelens.settings import CodeLensSettings, get_settings
 
@@ -50,7 +51,11 @@ def create_app(
 
     app = FastAPI(title="CodeLens API", version="1.0.0", docs_url=None if settings.is_production else "/docs")
     app.state.settings = settings
-    app.state.code = CodeService(DocStore(settings.data_dir / "codelens.sqlite3", settings.db_url), get_llm, embedder)
+    store = DocStore(settings.data_dir / "codelens.sqlite3", settings.db_url)
+    app.state.code = CodeService(store, get_llm, embedder)
+    # Every routed model call is kept with the reason it chose that model (routerlog.py: the router observatory).
+    app.state.router_log = routerlog.RouterLog(store)
+    set_call_sink(app.state.router_log.record)
     app.state.accounts = accounts_from(settings.neon_auth_base_url)  # None: sign-in off
 
     app.add_middleware(ErrorsAsJSON)  # inside CORS: even a crash answers with CORS headers
@@ -67,6 +72,7 @@ def create_app(
     app.state.limiter = limiter
     app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
     app.include_router(service.router)
+    app.include_router(routerlog.router)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:

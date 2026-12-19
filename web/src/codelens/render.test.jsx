@@ -53,3 +53,42 @@ describe('the hand-over readiness chapter renders', () => {
     expect(() => renderToString(h(C.ReadinessReport, { repo, report: clean, open: () => {} }))).not.toThrow()
   })
 })
+
+describe('the router page renders', async () => {
+  const { __test__: R } = await import('./RouterPage')
+  const total = { calls: 3, ok: 3, success_rate: 1, first_choice_rate: 0.667, fallback_rate: 0.333, quota_refusals: 0, failed: 0, p50_ms: 1800, p95_ms: 5200, input_tokens: 3600, output_tokens: 900, usd: 0.0018 }
+  const call = { id: 'd1', at: '2026-12-18T17:00:00+00:00', task: 'codelens.pack', model: 'qwen/qwen3.8-27b', selected: 'openai/gpt-oss-120b', reason: 'complex text multi_document_analysis request; openai/gpt-oss-120b is the best eligible match (score 110.0)', complexity: 'COMPLEX', outcome: 'ok', error: null, fallback: true, attempts: 2, latency_ms: 2100, input_tokens: 1200, output_tokens: 300, usd: 0.0006 }
+  const stats = {
+    days: 7, kept_days: 30, total,
+    models: [{ model: 'openai/gpt-oss-120b', calls: 2, share: 0.667, ok: 2, success_rate: 1, ranked_first: 3, served_as_fallback: 0, p50_ms: 1500, p95_ms: 2000, tokens: 3000, usd: 0.0012 }],
+    tasks: [{ task: 'codelens.ask', calls: 1, models: { 'openai/gpt-oss-120b': 1 }, complexity: { STANDARD: 1 }, success_rate: 1, fallback_rate: 0, p50_ms: 900, p95_ms: 900, avg_input_tokens: 1200 }],
+    ruled_out: [{ model: 'openai/gpt-oss-20b', reason: 'below the reasoning floor for a complex request', times: 2 }],
+    fallback_chains: [{ chain: 'openai/gpt-oss-120b (rate_limit) → qwen/qwen3.8-27b', times: 1 }],
+    quota: [{ model: 'openai/gpt-oss-120b', at: '2026-12-18T17:00:00+00:00', limit: 1000, remaining: 120, resets_in_s: 3600 }],
+    per_day: [{ day: '2026-12-17', calls: 1, ok: 1, fallbacks: 0 }, { day: '2026-12-18', calls: 2, ok: 2, fallbacks: 1 }],
+    recent: [call],
+  }
+  const policy = {
+    provider: 'groq', routed: true, configured: true, safe_default: 'openai/gpt-oss-120b',
+    tasks: [{ task: 'codelens.ask', complexity: 'STANDARD', category: 'rag_answer', structured: 'none', floor_tier: 2 }],
+    models: [
+      { id: 'openai/gpt-oss-120b', endpoint: 'chat', free_tier: true, available: true, availability: 'listed and active', general_purpose: true, roles: ['reasoning'], tier: 4, context_window: 131072, stage: 'production' },
+      { id: 'llama-3.3-70b-versatile', endpoint: 'chat', free_tier: null, available: true, availability: 'listed and active', general_purpose: true, roles: [], tier: 0, context_window: 131072, stage: 'production' },
+      { id: 'openai/gpt-oss-safeguard-20b', endpoint: 'chat', free_tier: true, available: true, availability: 'listed and active', general_purpose: false, roles: ['safety'], tier: 2, context_window: 131072, stage: 'preview' },
+    ],
+  }
+  it('stats with calls, and with none', () => {
+    expect(renderToString(h(R.Stats, { stats }))).toContain('Running low')
+    expect(renderToString(h(R.Stats, { stats: { ...stats, total: { ...total, calls: 0 } } }))).toContain('No model calls')
+  })
+  it('a decision, the dry run and the model table', () => {
+    const d = { ...call, classification: { complexity: 'COMPLEX', modality: 'text', structured: 'json', est_input_tokens: 1200, priority: 3, reasons: ['task profile codelens.pack: complex multi_document_analysis'] },
+      candidates: [{ model: 'openai/gpt-oss-120b', score: 110, notes: [] }, { model: 'qwen/qwen3.8-27b', score: 80, notes: ['preview'] }], rejected: [{ model: 'openai/gpt-oss-20b', reason: 'below the reasoning floor' }], attempts: [{ model: 'openai/gpt-oss-120b', ok: false, error: 'rate_limit' }, { model: 'qwen/qwen3.8-27b', ok: true, ms: 2100 }] }
+    expect(renderToString(h(R.Decision, { d }))).toContain('chosen')
+    expect(() => renderToString(h(R.Preview, { policy }))).not.toThrow()
+    const table = renderToString(h(R.Models, { policy }))
+    expect(table).toContain('Not on the free tier')
+    expect(table).toContain('Only for safety')
+    expect(renderToString(h(R.Models, { policy: { provider: 'anthropic', routed: false } }))).toContain('anthropic')
+  })
+})

@@ -20,6 +20,18 @@ The onboarding pack and answers come from an LLM through the shared core's route
 Every file path the LLM mentions is checked against the index; invented paths are dropped. The readiness report
 and the hand-over document are deterministic: they state only what the code shows.
 
+**The router, in the open.** Each model call is kept in CodeLens's database with the reason its model was chosen:
+how the request was classified, every eligible model's score, every model ruled out and why, and each attempt
+(`api/src/codelens/routerlog.py`, metadata only, 30 days). `/codelens/router` shows it: success, first-choice and
+fallback rates, latency, tokens, model share, rule-out reasons, quota left, each decision, and a dry run that says
+which model a request would get. The module imports nothing from CodeLens, so it can move into a shared router
+service or MCP server.
+
+**The hand-over document** prints (or saves as PDF) as a formal knowledge-transfer document: cover and document
+control (ID, version, status, revision history, distribution), contents, numbered sections, risk and action
+registers, tables for the outgoing owner to fill in and a sign-off block, on A4 with a running header and
+"Page X of Y". The Markdown version carries the same details for wikis.
+
 Limits, sized for a Vercel Hobby function (300 s, one vCPU, 4 Active CPU-hours a month):
 
 | Setting | Default | Why |

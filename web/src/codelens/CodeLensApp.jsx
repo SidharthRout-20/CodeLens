@@ -13,6 +13,7 @@ import Markdown from 'react-markdown'
 import { navigate, usePath } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, ProductShell, Spinner } from '@appcore/web/ui'
 import { errorText, get, post, streamPost } from '../http'
+import RouterPage from './RouterPage'
 
 const ACCENT = 'from-amber-500 via-orange-500 to-rose-500'
 const BASE = '/codelens'
@@ -40,13 +41,16 @@ const CHAPTERS = [
 ]
 
 const blobUrl = (r, path, start, end) => `${r.url}/blob/HEAD/${path}${start ? `#L${start}${end ? `-L${end}` : ''}` : ''}`
+const ROUTER = `${BASE}/router` // the router observatory (RouterPage.jsx); repo ids are hex, so it never clashes
 const repoIdFrom = (path) => (path.startsWith(`${BASE}/`) ? path.slice(BASE.length + 1).match(/^[\w-]+/)?.[0] ?? null : null)
 
 export default function CodeLensApp() {
-  const id = repoIdFrom(usePath())
+  const path = usePath()
+  const router = path === ROUTER || path.startsWith(`${ROUTER}/`)
+  const id = router ? null : repoIdFrom(path)
   return (
     <ProductShell name="CodeLens" tagline="Onboard onto any codebase in a week, without waiting for KT sessions" icon={Code2}>
-      <Boundary key={id ?? 'start'}>{id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
+      <Boundary key={router ? 'router' : (id ?? 'start')}>{router ? <RouterPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
     </ProductShell>
   )
 }
@@ -151,6 +155,9 @@ function Start() {
       )}
       <WhatYouGet />
       <p className="text-center text-[12px] text-ink-500">Public repositories only, up to 40 MB. Nothing is pushed to the repo; CodeLens only reads it.</p>
+      <p className="text-center text-[12.5px]">
+        <button type="button" onClick={() => navigate(ROUTER)} className="inline-flex items-center gap-1 text-ink-400 hover:text-white"><RouteIcon className="size-3.5" /> How CodeLens picks its AI model, and how that's going <ArrowRight className="size-3.5" /></button>
+      </p>
     </div>
   )
 }
