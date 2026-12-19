@@ -45,9 +45,11 @@ def create_app(
         return llm["llm"]
 
     if embedder is None:
-        from codelens.embeddings import Embedder
+        from codelens.embeddings import LazyEmbedder
 
-        embedder = Embedder(settings.model_cache_dir)
+        # Loaded on first use (indexing, a question), not at start-up: a fresh server that only opens packs never
+        # spends CPU loading the ~130 MB model.
+        embedder = LazyEmbedder(settings.model_cache_dir)
 
     app = FastAPI(title="CodeLens API", version="1.0.0", docs_url=None if settings.is_production else "/docs")
     app.state.settings = settings

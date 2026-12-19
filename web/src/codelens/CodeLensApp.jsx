@@ -86,6 +86,55 @@ function HeaderNav({ path }) {
   )
 }
 
+/** "42 s", "12 min", "3 h 12 min": how long until something opens again. */
+function untilText(seconds) {
+  const s = Math.max(0, Math.ceil(seconds))
+  if (s < 60) return `${s} s`
+  const m = Math.ceil(s / 60)
+  if (m < 60) return `${m} min`
+  const h = Math.floor(m / 60)
+  return m % 60 ? `${h} h ${m % 60} min` : `${h} h`
+}
+
+/** [seconds left, when it ends] for a wait that started now; ticks every second and stops at 0. */
+function useCountdown(seconds) {
+  const [end] = useState(() => Date.now() + (seconds ?? 0) * 1000)
+  const [left, setLeft] = useState(seconds ?? 0)
+  useEffect(() => {
+    if (!seconds) return undefined
+    const t = setInterval(() => {
+      const l = Math.max(0, (end - Date.now()) / 1000)
+      setLeft(l)
+      if (l <= 0) clearInterval(t)
+    }, 1000)
+    return () => clearInterval(t)
+  }, [end, seconds])
+  return [left, end]
+}
+
+/** A limit or a used-up free quota: what happened, a live countdown, and a way on, never a dead end. */
+function LimitNote({ message, retryAfter, onRetry, children }) {
+  const [left, end] = useCountdown(retryAfter)
+  const at = new Date(end).toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })
+  return (
+    <div role="status" className="mt-3 rounded-2xl border border-amber-400/25 bg-amber-400/[0.06] p-4 text-[13px]">
+      <p className="text-ink-100">{message}</p>
+      <p className="mt-1.5 flex flex-wrap items-center gap-2 text-ink-300">
+        {left > 0 ? (
+          <span>Opens again in <span className="font-semibold text-white tabular-nums">{untilText(left)}</span>{left >= 3600 ? ` (about ${at})` : ''}.</span>
+        ) : (
+          <span className="text-emerald-300">It should be open again now.</span>
+        )}
+        {onRetry && <button type="button" className="chip" disabled={left > 0} onClick={onRetry}>Try again</button>}
+      </p>
+      {children}
+    </div>
+  )
+}
+
+/** An error as the screen keeps it: the sentence, plus when to try again if the server said. */
+const failureOf = (e) => ({ text: errorText(e), retryAfter: e?.retryAfter ?? null, kind: e?.kind ?? null })
+
 /** A crash shows a way back, never a blank page. */
 class Boundary extends Component {
   state = { failed: false }
@@ -135,9 +184,9 @@ function Start() {
         else if (ev.event === 'done') repo = ev.repo
         // Kept, not thrown: the shared SSE parser swallows errors thrown in this callback, which turned every
         // failure into the "too big" message below.
-        else if (ev.event === 'error') failed = String(ev.message)
+        else if (ev.event === 'error') failed = ev
       })
-      if (failed) throw new Error(failed)
+      if (failed) throw Object.assign(new Error(String(failed.message)), { retryAfter: failed.retry_after ?? null, kind: failed.kind ?? null })
       // The stream can end without a result when the server runs out of time or memory on a big repo.
       if (!repo) throw new Error('The server stopped before it finished reading this repository. It may be too big for the free server: try a smaller one, or one of the examples.')
       step('pack')
@@ -145,9 +194,10 @@ function Start() {
       navigate(`${BASE}/${repo.id}`)
     } catch (e) {
       setStages(null)
-      setError(errorText(e))
+      setError(failureOf(e))
     }
   }
+  const readyExamples = EXAMPLES.filter((x) => ready[x.url])
 
   if (stages) return <Building stages={stages} found={found} />
   return (
@@ -175,7 +225,18 @@ function Start() {
             </button>
           ))}
         </p>
-        <ErrorNote message={error} />
+        {error?.retryAfter ? (
+          <LimitNote key={error.text} message={error.text} retryAfter={error.retryAfter} onRetry={url.trim() ? () => void build(url) : undefined}>
+            {readyExamples.length > 0 && (
+              <p className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-300">
+                Meanwhile, these open instantly:
+                {readyExamples.map((x) => <button key={x.url} type="button" className="chip" onClick={() => tryExample(x)}>{x.url.replace('https://github.com/', '')}</button>)}
+              </p>
+            )}
+          </LimitNote>
+        ) : (
+          <ErrorNote message={error?.text} />
+        )}
       </Card>
       {repos?.length > 0 && (
         <section>
@@ -380,10 +441,10 @@ function PackView({ id }) {
 
   const loadPack = useCallback(() => {
     setError(null)
-    post(`/api/code/repos/${id}/pack`).then(setPack).catch((e) => setError(errorText(e)))
+    post(`/api/code/repos/${id}/pack`).then(setPack).catch((e) => setError(failureOf(e)))
   }, [id])
   useEffect(() => {
-    get(`/api/code/repos/${id}`).then((r) => { setRepo(r); loadPack() }).catch((e) => setError(errorText(e)))
+    get(`/api/code/repos/${id}`).then((r) => { setRepo(r); loadPack() }).catch((e) => setError(failureOf(e)))
   }, [id, loadPack])
 
   const tabs = useRef(null)
@@ -404,7 +465,7 @@ function PackView({ id }) {
   }
   const share = () => void navigator.clipboard.writeText(location.href).then(() => { setCopied(true); setTimeout(() => setCopied(false), 1800) })
 
-  if (error && !repo) return <div className="mx-auto max-w-md py-10"><ErrorNote message={error} /><BackLink /></div>
+  if (error && !repo) return <div className="mx-auto max-w-md py-10"><ErrorNote message={error.text} /><BackLink /></div>
   if (!repo) return <Spinner label="Opening the onboarding pack…" />
   const index = CHAPTERS.findIndex((c) => c.id === chapter)
   const prev = CHAPTERS[index - 1]
@@ -446,7 +507,13 @@ function PackView({ id }) {
 
       {!pack && chapter !== 'ask' && chapter !== 'ready' ? (
         error ? (
-          <Card><ErrorNote message={error} /><button type="button" className="chip mt-3" onClick={loadPack}>Try again</button></Card>
+          <Card>
+            {error.retryAfter ? (
+              <LimitNote key={error.text} message={`${error.text} Every other chapter works meanwhile: the readiness check and questions don't need it.`} retryAfter={error.retryAfter} onRetry={loadPack} />
+            ) : (
+              <><ErrorNote message={error.text} /><button type="button" className="chip mt-3" onClick={loadPack}>Try again</button></>
+            )}
+          </Card>
         ) : (
           <Card className="py-10 text-center"><Spinner label="Writing the onboarding pack from the code…" /></Card>
         )
@@ -882,7 +949,7 @@ function Ask({ repo, pack, open }) {
       const res = await post(`/api/code/repos/${repo.id}/ask`, { question: text })
       setThread((t) => t.map((x, i) => (i === t.length - 1 ? { ...x, ...res } : x)))
     } catch (e) {
-      setThread((t) => t.map((x, i) => (i === t.length - 1 ? { ...x, error: errorText(e) } : x)))
+      setThread((t) => t.map((x, i) => (i === t.length - 1 ? { ...x, error: failureOf(e) } : x)))
     } finally {
       setBusy(false)
     }
@@ -897,7 +964,7 @@ function Ask({ repo, pack, open }) {
         {thread.map((t, i) => (
           <div key={i} className="space-y-2">
             <p className="ml-auto w-fit max-w-[85%] rounded-2xl rounded-br-md bg-white/[0.08] px-3 py-2 text-[14px] text-white">{t.q}</p>
-            {t.error ? <ErrorNote message={t.error} /> : !t.answer ? <Spinner label="Reading the relevant code…" /> : <AnswerBlock repo={repo} t={t} open={open} />}
+            {t.error ? (t.error.retryAfter ? <LimitNote message={t.error.text} retryAfter={t.error.retryAfter} onRetry={() => void ask(t.q)} /> : <ErrorNote message={t.error.text} />) : !t.answer ? <Spinner label="Reading the relevant code…" /> : <AnswerBlock repo={repo} t={t} open={open} />}
           </div>
         ))}
       </div>
@@ -968,4 +1035,4 @@ function CodeViewer({ repo, file, onClose }) {
   )
 }
 
-export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial, readOn }
+export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial, readOn, LimitNote, failureOf, untilText }

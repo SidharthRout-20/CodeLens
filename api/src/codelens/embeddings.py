@@ -33,3 +33,29 @@ class Embedder:
         # query_embed adds the model-specific query instruction prefix for BGE.
         with self._lock:
             return np.array(next(iter(self._model.query_embed(text))), dtype=np.float32)
+
+
+class LazyEmbedder:
+    """An Embedder made on first use. Vercel's Hobby plan counts active CPU, and loading the model costs about 20 s of
+    it on every fresh server; most requests (a pack, the readiness check, the router page) never need it."""
+
+    def __init__(self, cache_dir: Path, model: str = MODEL) -> None:
+        self._args = (cache_dir, model)
+        self._real: Embedder | None = None
+        self._lock = threading.Lock()
+
+    @property
+    def loaded(self) -> bool:
+        return self._real is not None
+
+    def _get(self) -> Embedder:
+        with self._lock:
+            if self._real is None:
+                self._real = Embedder(*self._args)
+            return self._real
+
+    def embed_documents(self, texts: Sequence[str]) -> np.ndarray:
+        return self._get().embed_documents(texts)
+
+    def embed_query(self, text: str) -> np.ndarray:
+        return self._get().embed_query(text)

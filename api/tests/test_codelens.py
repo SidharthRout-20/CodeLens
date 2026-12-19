@@ -430,3 +430,85 @@ def test_a_repo_read_recently_opens_again_instead_of_being_read_from_scratch(app
     later = dt.datetime.now(dt.UTC) + dt.timedelta(days=REUSE_DAYS + 1)
     assert svc.existing("https://github.com/acme/demo", now=later) is None
     assert svc.existing("https://github.com/acme/demo")["id"] == repo["id"]
+
+
+def test_a_busy_day_cant_use_up_the_month_and_says_when_it_opens_again(app_client, monkeypatch):
+    import datetime as dt
+
+    c = app_client
+    svc = c.app.state.code
+    day = dt.datetime.now(dt.UTC).strftime("%Y-%m-%d")
+    monkeypatch.setenv("CODELENS_DAILY_INDEXES", "1")
+    assert parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/one"}).text)[-1][0] == "done"
+    assert svc.db.get("usage", day)["indexes"] == 1
+    events = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/two"}).text)
+    kind, data = events[-1]
+    assert kind == "error" and data["kind"] == "daily_limit" and 0 < data["retry_after"] <= 86_400
+    assert "today's 1 new repositories" in data["message"] and "examples" in data["message"]
+    assert not [e for e, _ in events if e == "stage"]  # refused before downloading anything
+    # A repo already read still opens on a full day.
+    assert parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/one"}).text)[-1][0] == "done"
+    # The month's limit says when it opens again too.
+    monkeypatch.setenv("CODELENS_DAILY_INDEXES", "5")
+    monkeypatch.setenv("CODELENS_MONTHLY_INDEXES", "1")
+    data = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/two"}).text)[-1][1]
+    assert data["kind"] == "monthly_limit" and data["retry_after"] <= 31 * 86_400 and "until 1 " in data["message"]
+
+
+def test_out_of_free_model_quota_is_a_countdown_not_a_crash(settings):
+    from fastapi.testclient import TestClient
+
+    from appcore.llm import NoCompatibleModelError
+    from codelens.main import create_app
+    from tests.conftest import VISITOR, FakeEmbedder
+
+    class OutOfQuota:
+        async def complete(self, system, messages, *, short=False):
+            raise NoCompatibleModelError("Groq's free-tier limit has been reached.", retry_after=125.4, quota=True)
+
+    app = create_app(settings, llm_factory=lambda _s: OutOfQuota(), embedder=FakeEmbedder())
+    with TestClient(app) as c:
+
+        async def fetch(owner, repo, ref):
+            return make_zip()
+
+        app.state.code.fetcher = fetch
+        c.headers["X-Visitor"] = VISITOR
+        repo = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/demo"}).text)[-1][1]["repo"]
+        for path, body in (
+            (f"/api/code/repos/{repo['id']}/pack", None),
+            (f"/api/code/repos/{repo['id']}/ask", {"question": "where?"}),
+        ):
+            r = c.post(path, json=body)
+            assert r.status_code == 429 and r.headers["Retry-After"] == "125"
+            assert r.json()["detail"] == {"message": "Groq's free-tier limit has been reached.", "kind": "model_quota",
+                                          "retry_after": 125}  # fmt: skip
+
+
+def test_the_embedding_model_loads_only_when_something_needs_it(settings, monkeypatch):
+    from codelens import embeddings
+    from codelens.main import create_app
+    from tests.conftest import FakeEmbedder, ScriptedLLM
+
+    made = []
+
+    class Counting(FakeEmbedder):
+        def __init__(self, *args, **kwargs):
+            made.append(args)
+
+    monkeypatch.setattr(embeddings, "Embedder", Counting)
+    app = create_app(settings, llm_factory=lambda _s: ScriptedLLM())
+    lazy = app.state.code.embedder
+    assert made == [] and not lazy.loaded  # starting the app (a pack page, a cold start) loads nothing
+    lazy.embed_query("where is slugify?")
+    lazy.embed_documents(["a", "b"])
+    assert len(made) == 1 and lazy.loaded  # made once, on first use
+
+
+def test_indexing_switched_off_says_so_plainly(app_client, monkeypatch):
+    monkeypatch.setenv("CODELENS_DAILY_INDEXES", "0")
+    data = parse_sse(app_client.post("/api/code/repos", json={"url": "https://github.com/acme/x"}).text)[-1][1]
+    assert data["message"].startswith("CodeLens isn't reading new repositories today.") and " 0 " not in data["message"]
+    monkeypatch.setenv("CODELENS_MONTHLY_INDEXES", "0")
+    data = parse_sse(app_client.post("/api/code/repos", json={"url": "https://github.com/acme/x"}).text)[-1][1]
+    assert data["kind"] == "monthly_limit" and "isn't reading new repositories until 1 " in data["message"]

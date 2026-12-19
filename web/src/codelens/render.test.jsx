@@ -3,6 +3,7 @@ import { renderToString } from 'react-dom/server'
 import { describe, expect, it } from 'vitest'
 import { __test__ as C } from './CodeLensApp'
 import { __test__ as Router } from './RouterPage'
+import { failure } from '@appcore/web/http'
 
 const stages = [{ stage: 'download', detail: 'a/b', done: true }, { stage: 'read', detail: '0.1 MB', done: true }, { stage: 'chunk', detail: '13 files', done: false }]
 const found = { repo: 'expressjs/morgan', event: 'preview', files: 13, lines: 2400, languages: [{ name: 'javascript', share: 80 }], folders: ['test', '(root)'], sample: ['index.js', 'test/a.js'], title: 'morgan' }
@@ -119,5 +120,27 @@ describe('ways around CodeLens', () => {
     expect(days.find((d) => d.day === '2026-12-17').calls).toBe(3)
     expect(days.filter((d) => d.calls === 0)).toHaveLength(6)
     expect(new Set(days.map((d) => d.day)).size).toBe(7)
+  })
+})
+
+describe('limits are a countdown, never a dead end', () => {
+  it('says how long, in words', () => {
+    expect([42, 60, 61, 720, 3600, 3660, 11_520].map(C.untilText)).toEqual(['42 s', '1 min', '2 min', '12 min', '1 h', '1 h 1 min', '3 h 12 min'])
+  })
+  it('the server\'s reason and wait reach the screen', async () => {
+    const res = new Response(JSON.stringify({ detail: { message: 'Daily limit reached.', kind: 'daily_limit', retry_after: 3600 } }), { status: 429, headers: { 'Retry-After': '3600' } })
+    const e = await failure(res)
+    expect(C.failureOf(e)).toEqual({ text: 'Daily limit reached.', retryAfter: 3600, kind: 'daily_limit' })
+    const plain = await failure(new Response(JSON.stringify({ detail: 'Busy.' }), { status: 503 }))
+    expect(C.failureOf(plain)).toEqual({ text: 'Busy.', retryAfter: null, kind: null })
+    const header = await failure(new Response(JSON.stringify({ detail: 'Slow down.' }), { status: 429, headers: { 'Retry-After': '30' } }))
+    expect(header.retryAfter).toBe(30)
+  })
+  it('the note shows the wait and a way to try again', () => {
+    const html = renderToString(h(C.LimitNote, { message: 'Out of free quota.', retryAfter: 125, onRetry: () => {} }))
+    expect(html).toContain('Out of free quota.')
+    expect(html).toContain('Opens again in')
+    expect(html).toContain('3 min')
+    expect(html).toContain('Try again')
   })
 })

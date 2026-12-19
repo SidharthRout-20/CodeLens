@@ -31,6 +31,7 @@ import logging
 import os
 import posixpath
 import re
+import time
 import zipfile
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -45,6 +46,7 @@ from rank_bm25 import BM25Okapi
 
 from appcore.ai import Lenient, ask_json, ask_text, clip, llm_failure, sse
 from appcore.docstore import DocStore, new_id, now_iso
+from appcore.llm import NoCompatibleModelError
 from appcore.security import limiter, rate_limit_value
 from codelens import handover as handover_doc
 from codelens import readiness as readiness_report
@@ -67,6 +69,9 @@ MAX_CHUNKS = 300
 # deployment once they're used up; an index takes about 2 minutes on one vCPU, so 60 use at most about 2 CPU-hours and
 # leave the rest for the other apps. CODELENS_MONTHLY_INDEXES overrides it; 0 turns indexing off.
 MONTHLY_INDEXES = 60
+# New repositories a day (UTC), so a busy day (a post, a link shared around) can't use up the whole month at once.
+# CODELENS_DAILY_INDEXES overrides it; 0 turns indexing off. Repos already read still open (REUSE_DAYS).
+DAILY_INDEXES = 15
 KEEP_DAYS = 30  # an index nobody has opened for this long is deleted (each big repo stores about 4-6 MB)
 # The same repo (and branch) indexed this recently is opened again instead of being read from scratch: instant for the
 # next person, and no monthly slot or model call spent. Each pack says when its code was read.
@@ -327,13 +332,39 @@ def max_chunks() -> int:
     return value if value >= 100 else MAX_CHUNKS
 
 
+def _count_setting(name: str, default: int) -> int:
+    """A whole number from the environment (0 allowed), or the default when it's unset or not a whole number."""
+    try:
+        value = int(os.environ.get(name, ""))
+    except ValueError:
+        return default
+    return value if value >= 0 else default
+
+
 def monthly_indexes() -> int:
     """MONTHLY_INDEXES, or CODELENS_MONTHLY_INDEXES when set to a whole number (0 turns indexing off)."""
-    try:
-        value = int(os.environ.get("CODELENS_MONTHLY_INDEXES", ""))
-    except ValueError:
-        return MONTHLY_INDEXES
-    return value if value >= 0 else MONTHLY_INDEXES
+    return _count_setting("CODELENS_MONTHLY_INDEXES", MONTHLY_INDEXES)
+
+
+def daily_indexes() -> int:
+    """DAILY_INDEXES, or CODELENS_DAILY_INDEXES when set to a whole number (0 turns indexing off)."""
+    return _count_setting("CODELENS_DAILY_INDEXES", DAILY_INDEXES)
+
+
+def limit_reached(message: str, kind: str, retry_after: float) -> HTTPException:
+    """429 with what to show: the sentence, why (kind), and in how many seconds it opens again."""
+    seconds = max(1, int(retry_after))
+    return HTTPException(
+        429, {"message": message, "kind": kind, "retry_after": seconds}, headers={"Retry-After": str(seconds)}
+    )
+
+
+def model_unavailable(exc: Exception) -> HTTPException:
+    """A model call that failed, for the browser. Out of free quota: 429 with when to try again; else 503."""
+    if isinstance(exc, NoCompatibleModelError) and exc.retry_after:
+        kind = "model_quota" if exc.quota else "model_busy"
+        return limit_reached(str(exc), kind, exc.retry_after)
+    return HTTPException(503, llm_failure(exc))
 
 
 def budget(chunks: list[dict[str, Any]], limit: int | None = None) -> list[dict[str, Any]]:
@@ -585,23 +616,44 @@ class CodeService:
         return max(hits, key=lambda r: r.get("created_at") or "", default=None)
 
     def month_left(self, now: dt.datetime | None = None, *, count: bool = False) -> None:
-        """Refuse an index once this month's limit (monthly_indexes) is used up; with count, use one up.
-        Checked before the download and counted once the archive has code, so a mistyped URL costs nothing.
-        Two indexes starting at the same moment on different servers can both pass the last slot: off by one at most
-        per extra server, well inside the CPU allowance the limit protects."""
+        """Refuse an index once this month's limit (monthly_indexes) or today's (daily_indexes) is used up; with
+        count, use one of each up. Checked before the download and counted once the archive has code, so a mistyped
+        URL costs nothing. Two indexes starting at the same moment on different servers can both pass the last slot:
+        off by one at most per extra server, well inside the CPU allowance the limits protect."""
         now = now or dt.datetime.now(dt.UTC)
-        month = now.strftime("%Y-%m")
+        month, day = now.strftime("%Y-%m"), now.strftime("%Y-%m-%d")
         used = int((self.db.get("usage", month) or {}).get("indexes", 0))
-        limit = monthly_indexes()
+        today = int((self.db.get("usage", day) or {}).get("indexes", 0))
+        limit, daily = monthly_indexes(), daily_indexes()
         if used >= limit:
-            reopens = (now.replace(day=1) + dt.timedelta(days=32)).strftime("1 %B")
-            raise HTTPException(
-                429,
-                f"CodeLens has reached this month's limit of {limit} new repositories, so it isn't indexing more "
-                f"until {reopens}. Repositories already indexed still work.",
+            start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+            reopens = (start + dt.timedelta(days=32)).replace(day=1)
+            done = (
+                f"CodeLens has reached this month's limit of {limit} new repositories, so it isn't reading more "
+                f"until 1 {reopens:%B}."
+                if limit
+                else f"CodeLens isn't reading new repositories until 1 {reopens:%B}."
+            )
+            raise limit_reached(
+                f"{done} Repositories already read still open, and so do the examples.",
+                "monthly_limit",
+                (reopens - now).total_seconds(),
+            )
+        if today >= daily:
+            tomorrow = now.replace(hour=0, minute=0, second=0, microsecond=0) + dt.timedelta(days=1)
+            done = (
+                f"CodeLens has read today's {daily} new repositories (a free server, so it keeps a daily limit)."
+                if daily
+                else "CodeLens isn't reading new repositories today."
+            )
+            raise limit_reached(
+                f"{done} Repositories already read still open, and so do the examples.",
+                "daily_limit",
+                (tomorrow - now).total_seconds(),
             )
         if count:
             self.db.put("usage", {"indexes": used + 1}, id=month)
+            self.db.put("usage", {"indexes": today + 1}, id=day)
 
     async def download(self, owner: str, repo: str, ref: str | None) -> bytes:
         if self.fetcher is not None:
@@ -634,6 +686,7 @@ class CodeService:
             yield {"event": "done", "repo": public(hit), "reused": True}
             return
         self.month_left()
+        cpu0 = time.process_time()  # this server's CPU spent on the index: what the monthly limit is set from
         yield {"event": "stage", "stage": "download", "detail": f"{owner}/{name}"}
         blob = await self.download(owner, name, ref)
         yield {"event": "stage", "stage": "read", "detail": f"{len(blob) / 1e6:.1f} MB archive"}
@@ -667,6 +720,8 @@ class CodeService:
         yield {"event": "stage", "stage": "graph", "detail": "import edges"}
         file_set, lookup = set(files), ImportLookup(files)
         edges = sorted({(src, dst) for src, text in files.items() for dst in imports_of(src, text, file_set, lookup)})
+        cpu_s = round(time.process_time() - cpu0, 1)
+        logger.info("codelens: indexed %s/%s: %d chunks, %.1f s of CPU", owner, name, len(chunks), cpu_s)
         yield {"event": "found", "edges": len(edges), "symbols": sum(1 for c in chunks if c.get("symbol")),
                "coverage": cover}  # fmt: skip
 
@@ -681,7 +736,8 @@ class CodeService:
                 "owner": owner, "name": name, "ref": ref, "url": f"https://github.com/{owner}/{name}",
                 "files": sorted(files), "file_lines": {p: t.count("\n") + 1 for p, t in files.items()},
                 "edges": edges, "languages": dict(sorted(langs.items(), key=lambda kv: -kv[1])),
-                "chunks": len(chunks), "coverage": cover, "readme": readme[:6000], "tour": None, "pack": None, **extra,
+                "chunks": len(chunks), "coverage": cover, "readme": readme[:6000], "tour": None, "pack": None,
+                "cpu_s": cpu_s, **extra,
             },
             id=repo_id,
         )  # fmt: skip
@@ -875,7 +931,7 @@ async def index_repo(request: Request, body: RepoIn, svc: Code, who: Who) -> Str
                     add_tenant(svc, ev["repo"]["id"], who, reused=bool(ev.get("reused")))
                 yield sse(ev.pop("event"), ev)
         except HTTPException as exc:
-            yield sse("error", {"message": exc.detail})
+            yield sse("error", exc.detail if isinstance(exc.detail, dict) else {"message": exc.detail})
         except zipfile.BadZipFile:
             yield sse("error", {"message": "GitHub returned an invalid archive."})
         except httpx.HTTPError:
@@ -954,7 +1010,7 @@ async def ask(request: Request, repo_id: str, body: AskIn, svc: Code) -> dict[st
     try:
         return await svc.ask(repo, body.question)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(503, llm_failure(exc)) from None
+        raise model_unavailable(exc) from None
 
 
 @router.post("/repos/{repo_id}/tour")
@@ -964,7 +1020,7 @@ async def tour(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
     try:
         return await svc.tour(repo)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(503, llm_failure(exc)) from None
+        raise model_unavailable(exc) from None
 
 
 @router.post("/repos/{repo_id}/pack")
@@ -975,7 +1031,7 @@ async def pack(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
     try:
         return await svc.pack(repo)
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(503, llm_failure(exc)) from None
+        raise model_unavailable(exc) from None
 
 
 @router.post("/repos/{repo_id}/handover")
@@ -988,7 +1044,7 @@ async def handover(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
     except KeyError:
         raise HTTPException(404, "This repository's index is gone. Index it again.") from None
     except Exception as exc:  # noqa: BLE001
-        raise HTTPException(503, llm_failure(exc)) from None
+        raise model_unavailable(exc) from None
 
 
 @router.get("/repos/{repo_id}/readiness")
