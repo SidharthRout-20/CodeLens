@@ -68,6 +68,10 @@ MAX_CHUNKS = 300
 # leave the rest for the other apps. CODELENS_MONTHLY_INDEXES overrides it; 0 turns indexing off.
 MONTHLY_INDEXES = 60
 KEEP_DAYS = 30  # an index nobody has opened for this long is deleted (each big repo stores about 4-6 MB)
+# The same repo (and branch) indexed this recently is opened again instead of being read from scratch: instant for the
+# next person, and no monthly slot or model call spent. Each pack says when its code was read.
+REUSE_DAYS = 7
+MAX_TENANTS = 1000  # whose list a shared index is on: the most recent this many
 SWEEP_EVERY = dt.timedelta(hours=1)  # the clean-up runs at most this often, on index requests
 WINDOW_LINES = 60
 EMBED_SLICE = 48  # chunks embedded per step while indexing
@@ -110,6 +114,11 @@ def symbol_at(line: str) -> str | None:
 class RepoIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
     url: str = Field(max_length=300)
+
+
+class LookupIn(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    urls: list[str] = Field(max_length=12)
 
 
 class AskIn(BaseModel):
@@ -558,6 +567,23 @@ class CodeService:
         except Exception:  # noqa: BLE001
             logger.exception("codelens: clean-up of old indexes failed")
 
+    def existing(self, url: str, *, with_pack: bool = False, now: dt.datetime | None = None) -> dict[str, Any] | None:
+        """The newest complete index of this repo and branch read in the last REUSE_DAYS days, or None. With
+        with_pack, only one whose onboarding pack is written (so it opens without any model call)."""
+        m = REPO_URL.match(url.strip())
+        if not m:
+            return None
+        owner, name, ref = m[1].lower(), m[2].lower(), m[3] or None
+        since = ((now or dt.datetime.now(dt.UTC)) - dt.timedelta(days=REUSE_DAYS)).isoformat(timespec="seconds")
+        hits = [
+            r for r in self.db.list("repos", limit=10_000)
+            if str(r.get("owner", "")).lower() == owner and str(r.get("name", "")).lower() == name
+            and (r.get("ref") or None) == ref and (r.get("created_at") or "") >= since
+            and "all_paths" in r  # indexed with every check (older indexes lack the hand-over facts)
+            and (r.get("pack") or not with_pack)
+        ]  # fmt: skip
+        return max(hits, key=lambda r: r.get("created_at") or "", default=None)
+
     def month_left(self, now: dt.datetime | None = None, *, count: bool = False) -> None:
         """Refuse an index once this month's limit (monthly_indexes) is used up; with count, use one up.
         Checked before the download and counted once the archive has code, so a mistyped URL costs nothing.
@@ -602,6 +628,11 @@ class CodeService:
         owner, name, ref = m[1], m[2], m[3]
         if ref and (".." in ref or ref.startswith("/")):
             raise HTTPException(422, "Invalid branch name.")
+        if (hit := self.existing(url)) is not None:  # read recently: open it (no download, no slot, no model call)
+            self.touch(hit)
+            yield {"event": "stage", "stage": "download", "detail": f"{owner}/{name}: already read"}
+            yield {"event": "done", "repo": public(hit), "reused": True}
+            return
         self.month_left()
         yield {"event": "stage", "stage": "download", "detail": f"{owner}/{name}"}
         blob = await self.download(owner, name, ref)
@@ -802,7 +833,8 @@ def preview_of(files: dict[str, str], langs: dict[str, int], readme: str) -> dic
 
 
 def public(doc: dict[str, Any]) -> dict[str, Any]:
-    return {k: v for k, v in doc.items() if k not in ("readme", "file_lines", "pack", "all_paths", "meta")}
+    # tenants: whose list it's on (hashed ids), nobody else's business.
+    return {k: v for k, v in doc.items() if k not in ("readme", "file_lines", "pack", "all_paths", "meta", "tenants")}
 
 
 # ── API ───────────────────────────────────────────────────────────────────
@@ -840,7 +872,7 @@ async def index_repo(request: Request, body: RepoIn, svc: Code, who: Who) -> Str
         try:
             async for ev in svc.index(body.url):
                 if ev.get("event") == "done" and ev.get("repo", {}).get("id"):
-                    svc.db.patch("repos", ev["repo"]["id"], {"tenants": [who]})
+                    add_tenant(svc, ev["repo"]["id"], who, reused=bool(ev.get("reused")))
                 yield sse(ev.pop("event"), ev)
         except HTTPException as exc:
             yield sse("error", {"message": exc.detail})
@@ -854,6 +886,22 @@ async def index_repo(request: Request, body: RepoIn, svc: Code, who: Who) -> Str
     return StreamingResponse(
         events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
+
+
+def add_tenant(svc: CodeService, repo_id: str, who: str, *, reused: bool) -> None:
+    """Put a repo on someone's list. A reused index keeps whoever already has it (it's shared); a reused one made
+    before identities existed is the site owner's."""
+    doc = svc.db.get("repos", repo_id) or {}
+    current = (doc.get("tenants") if doc.get("tenants") is not None else [OWNER]) if reused else []
+    if who not in current:
+        svc.db.patch("repos", repo_id, {"tenants": [*current, who][-MAX_TENANTS:]})
+
+
+@router.post("/lookup")
+@limiter.limit("30/minute")
+def lookup(request: Request, body: LookupIn, svc: Code) -> dict[str, str | None]:
+    """For each URL, the id of a recent index whose pack is ready (it opens instantly), or None."""
+    return {u: (hit["id"] if (hit := svc.existing(u, with_pack=True)) else None) for u in body.urls}
 
 
 @router.post("/claim")

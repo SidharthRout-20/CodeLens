@@ -383,3 +383,50 @@ def test_no_identity_is_refused(app_client):
 def test_health(app_client):
     body = app_client.get("/api/health").json()
     assert body["status"] == "ok" and body["service"] == "codelens" and body["storage"] == "sqlite"
+
+
+def test_a_repo_read_recently_opens_again_instead_of_being_read_from_scratch(app_client, monkeypatch):
+    import datetime as dt
+
+    from codelens.service import REUSE_DAYS
+
+    c = app_client
+    svc = c.app.state.code
+    downloads = []
+
+    async def fetch(owner, repo, ref):
+        downloads.append(f"{owner}/{repo}")
+        return make_zip()
+
+    svc.fetcher = fetch
+    month = dt.datetime.now(dt.UTC).strftime("%Y-%m")
+    first = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/demo"}, headers=A).text)
+    repo = first[-1][1]["repo"]
+    assert "tenants" not in repo  # whose list it's on is nobody else's business
+
+    # Someone else pastes the same repo (other spelling, .git, trailing slash): the same index opens straight away.
+    monkeypatch.setenv("CODELENS_MONTHLY_INDEXES", "1")  # the month is used up, yet a reused repo still opens
+    again = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/ACME/Demo.git/"}, headers=B).text)
+    assert again[-1][0] == "done" and again[-1][1]["repo"]["id"] == repo["id"] and again[-1][1]["reused"] is True
+    assert downloads == ["acme/demo"] and svc.db.get("usage", month)["indexes"] == 1  # no download, no slot used
+    assert not [d for e, d in again if e == "stage" and d["stage"] != "download"]
+    # It's on both lists now, and either of them can still find it.
+    assert [r["id"] for r in c.get("/api/code/repos", headers=A).json()] == [repo["id"]]
+    assert [r["id"] for r in c.get("/api/code/repos", headers=B).json()] == [repo["id"]]
+
+    # Another branch is another index.
+    monkeypatch.setenv("CODELENS_MONTHLY_INDEXES", "5")
+    other = parse_sse(c.post("/api/code/repos", json={"url": "https://github.com/acme/demo/tree/dev"}).text)
+    assert other[-1][1]["repo"]["id"] != repo["id"] and downloads == ["acme/demo", "acme/demo"]
+
+    # The lookup says which examples open instantly: only one whose pack is written.
+    urls = ["https://github.com/acme/demo", "https://github.com/acme/nothing", "not a url"]
+    assert c.post("/api/code/lookup", json={"urls": urls}).json() == dict.fromkeys(urls)
+    assert c.post(f"/api/code/repos/{repo['id']}/pack").status_code == 200
+    assert c.post("/api/code/lookup", json={"urls": urls}).json()["https://github.com/acme/demo"] == repo["id"]
+    assert c.post("/api/code/lookup", json={"urls": ["x"] * 13}).status_code == 422
+
+    # Read too long ago: read again from GitHub, as a new index.
+    later = dt.datetime.now(dt.UTC) + dt.timedelta(days=REUSE_DAYS + 1)
+    assert svc.existing("https://github.com/acme/demo", now=later) is None
+    assert svc.existing("https://github.com/acme/demo")["id"] == repo["id"]

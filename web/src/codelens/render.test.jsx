@@ -102,6 +102,12 @@ describe('ways around CodeLens', () => {
     expect(home).toMatch(/aria-current="page"[^>]*>.*Home/s)
     expect(renderToString(h(C.HeaderNav, { path: '/codelens/abc123' }))).not.toContain('aria-current')
   })
+  it('the pack says when its code was read', () => {
+    expect(C.readOn(`${new Date().getFullYear()}-03-04T10:00:00+00:00`)).not.toMatch(/\d{4}/)
+    expect(C.readOn('2020-03-04T10:00:00+00:00')).toContain('2020')
+    expect(C.readOn(undefined)).toBe('')
+    expect(C.readOn('nonsense')).toBe('')
+  })
   it('a big-repo note only when source files were really left out', () => {
     expect(C.partial({ partial: true, source_files: 15, searchable_source: 15 })).toBe(false)
     expect(C.partial({ partial: true, source_files: 400, searchable_source: 250 })).toBe(true)

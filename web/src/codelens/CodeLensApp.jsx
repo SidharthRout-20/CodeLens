@@ -46,6 +46,12 @@ const chapterFromHash = () => {
   const h = typeof location === 'undefined' ? '' : location.hash.slice(1)
   return CHAPTERS.some((c) => c.id === h) ? h : CHAPTERS[0].id
 }
+/** "19 Dec", or "19 Dec 2025" for another year: when the code was read from GitHub (a reused index can be days old). */
+const readOn = (iso) => {
+  const d = iso ? new Date(iso) : null
+  if (!d || Number.isNaN(d.getTime())) return ''
+  return d.toLocaleDateString(undefined, { day: 'numeric', month: 'short', ...(d.getFullYear() === new Date().getFullYear() ? {} : { year: 'numeric' }) })
+}
 /** Say a big repo was only partly searched only when some source files really were left out. */
 const partial = (c) => !!c?.partial && (c.searchable_source ?? c.searchable ?? 0) < (c.source_files ?? 0)
 const repoIdFrom = (path) => (path.startsWith(`${BASE}/`) ? path.slice(BASE.length + 1).match(/^[\w-]+/)?.[0] ?? null : null)
@@ -105,7 +111,14 @@ function Start() {
   const [stages, setStages] = useState(null) // [{ stage, detail, done }] while building
   const [found, setFound] = useState({}) // what the repo turned out to contain, shown while it keeps working
   const [error, setError] = useState(null)
+  const [ready, setReady] = useState({}) // example URL → id of a pack that's already written (opens instantly)
   useEffect(() => void get('/api/code/repos').then(setRepos).catch(() => setRepos([])), [])
+  useEffect(() => void post('/api/code/lookup', { urls: EXAMPLES.map((x) => x.url) }).then(setReady).catch(() => {}), [])
+  const tryExample = (x) => {
+    if (ready[x.url]) return navigate(`${BASE}/${ready[x.url]}`)
+    setUrl(x.url)
+    void build(x.url)
+  }
 
   const build = async (target) => {
     setError(null)
@@ -155,8 +168,10 @@ function Start() {
         <p className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-500">
           No repo handy? Try one:
           {EXAMPLES.map((x) => (
-            <button key={x.url} type="button" className="chip" title={`${x.lang}: ${x.what}`} onClick={() => { setUrl(x.url); void build(x.url) }}>
+            <button key={x.url} type="button" className="chip" title={`${x.lang}: ${x.what}${ready[x.url] ? ' · ready, opens instantly' : ''}`} onClick={() => tryExample(x)}>
+              {ready[x.url] && <span aria-hidden className="size-1.5 rounded-full bg-emerald-400" />}
               {x.url.replace('https://github.com/', '')} <span className="text-ink-500">· {x.lang}</span>
+              {ready[x.url] && <span className="sr-only">(ready)</span>}
             </button>
           ))}
         </p>
@@ -403,7 +418,10 @@ function PackView({ id }) {
         <div className="flex flex-wrap items-center gap-3">
           <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
             <h1 className="truncate text-[22px] font-semibold text-white">{repo.owner}/{repo.name}</h1>
-            <p className="text-[12.5px] text-ink-400">Onboarding pack · {repo.files.length} files · {Object.keys(repo.languages).slice(0, 3).join(', ')}</p>
+            <p className="text-[12.5px] text-ink-400">
+              Onboarding pack · {repo.files.length} files · {Object.keys(repo.languages).slice(0, 3).join(', ')}
+              {readOn(repo.created_at) && <span title="When CodeLens read the code from GitHub"> · read {readOn(repo.created_at)}</span>}
+            </p>
             {partial(repo.coverage) && (
               <p className="mt-1 text-[12.5px] text-amber-300">
                 Big repository: answers search {repo.coverage.searchable_source ?? repo.coverage.searchable} of at least {repo.coverage.source_files} source files, source code before tests and docs.
@@ -950,4 +968,4 @@ function CodeViewer({ repo, file, onClose }) {
   )
 }
 
-export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial }
+export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial, readOn }
