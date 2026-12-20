@@ -1001,15 +1001,34 @@ function Ask({ repo, pack, open }) {
   )
 }
 
+// The excerpts to show under an answer without a click: the ones it cites ([n]), else the best-ranked ones it was
+// given. Every answer then names files and lines, even when the model forgot to cite.
+function keySources(answer, sources = [], max = 3) {
+  const cited = new Set([...String(answer || '').matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))
+  const pick = sources.filter((s) => cited.has(s.n))
+  return { cited: pick.length > 0, list: (pick.length ? pick : sources).slice(0, max) }
+}
+
 function AnswerBlock({ repo, t, open }) {
   const [showSources, setShowSources] = useState(false)
+  const key = keySources(t.answer, t.sources)
   return (
     <div className="rounded-2xl border border-white/[0.07] bg-white/[0.02] p-4">
       <div className="space-y-2 text-[14px] leading-relaxed text-ink-100 [&_code]:rounded [&_code]:bg-black/30 [&_code]:px-1 [&_li]:ml-4 [&_li]:list-disc [&_pre]:overflow-x-auto [&_pre]:rounded-lg [&_pre]:bg-black/30 [&_pre]:p-3 [&_strong]:text-white">
         <Markdown>{t.answer}</Markdown>
       </div>
+      {key.list.length > 0 && (
+        <p className="mt-3 flex flex-wrap items-center gap-1.5 text-[12px] text-ink-500">
+          {key.cited ? 'Cites' : 'Read from'}
+          {key.list.map((s) => (
+            <button key={s.n} type="button" onClick={() => open(s.path, s.start, s.end)} className="max-w-full truncate rounded-full border border-white/10 px-2 py-0.5 font-mono text-[11.5px] text-amber-200 hover:border-white/25" title={`Open ${s.path} at lines ${s.start}-${s.end}`}>
+              {s.path}:{s.start}-{s.end}
+            </button>
+          ))}
+        </p>
+      )}
       {t.sources?.length > 0 && (
-        <div className="mt-3">
+        <div className="mt-2">
           <button type="button" onClick={() => setShowSources((s) => !s)} aria-expanded={showSources} className="text-[12.5px] text-ink-400 hover:text-white">
             {showSources ? 'Hide' : 'Show'} the {t.sources.length} code excerpts this is based on
           </button>
@@ -1060,4 +1079,4 @@ function CodeViewer({ repo, file, onClose }) {
   )
 }
 
-export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial, readOn, LimitNote, failureOf, untilText }
+export const __test__ = { Building, Start, Overview, Areas, ReadingPath, Week, Ask, ReadinessReport, HeaderNav, partial, readOn, LimitNote, failureOf, untilText, keySources }

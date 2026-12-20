@@ -111,6 +111,16 @@ class FakeAccounts:
 
 
 @pytest.fixture(autouse=True)
+def _fresh_lookups():
+    """The /lookup answer cache is per process: each test starts without another test's answers."""
+    from codelens.service import LOOKUPS
+
+    LOOKUPS.clear()
+    yield
+    LOOKUPS.clear()
+
+
+@pytest.fixture(autouse=True)
 def _no_paid_calls(monkeypatch):
     """No test reaches Anthropic: the paid lane (paid.py) is off unless a test gives it a key and a fake client."""
     for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODELENS_CLAUDE_MONTHLY_USD"):

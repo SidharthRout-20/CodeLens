@@ -190,3 +190,12 @@ describe('the router page tells the truth about models', () => {
     expect(renderToString(h(Router.PaidExperiment, { paid: { ...paid, on: false, has_key: false, calls: 0, models: {} } }))).toContain('still on the bench')
   })
 })
+
+describe('every answer names files and lines', () => {
+  const sources = [1, 2, 3, 4, 5].map((n) => ({ n, path: `src/f${n}.js`, start: n * 10, end: n * 10 + 9 }))
+  it('shows what the answer cites, or else the best-ranked excerpts it was given', () => {
+    expect(C.keySources('Formatting lives in f4 [4] and f2 [2][4].', sources)).toEqual({ cited: true, list: [sources[1], sources[3]] })
+    expect(C.keySources('The formatter is in index.js.', sources)).toEqual({ cited: false, list: sources.slice(0, 3) })
+    expect(C.keySources('Nothing found.', [])).toEqual({ cited: false, list: [] })
+  })
+})

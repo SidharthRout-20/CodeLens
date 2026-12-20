@@ -602,19 +602,32 @@ class CodeService:
     def existing(self, url: str, *, with_pack: bool = False, now: dt.datetime | None = None) -> dict[str, Any] | None:
         """The newest complete index of this repo and branch read in the last REUSE_DAYS days, or None. With
         with_pack, only one whose onboarding pack is written (so it opens without any model call)."""
-        m = REPO_URL.match(url.strip())
-        if not m:
-            return None
-        owner, name, ref = m[1].lower(), m[2].lower(), m[3] or None
+        return self.existing_many([url], with_pack=with_pack, now=now)[url]
+
+    def existing_many(
+        self, urls: list[str], *, with_pack: bool = False, now: dt.datetime | None = None
+    ) -> dict[str, dict[str, Any] | None]:
+        """`existing` for several URLs with one read of the repository list (each row is a whole document)."""
+        wanted = {u: m for u in urls if (m := REPO_URL.match(u.strip()))}
+        if not wanted:
+            return dict.fromkeys(urls)
         since = ((now or dt.datetime.now(dt.UTC)) - dt.timedelta(days=REUSE_DAYS)).isoformat(timespec="seconds")
-        hits = [
+        rows = [
             r for r in self.db.list("repos", limit=10_000)
-            if str(r.get("owner", "")).lower() == owner and str(r.get("name", "")).lower() == name
-            and (r.get("ref") or None) == ref and (r.get("created_at") or "") >= since
+            if (r.get("created_at") or "") >= since
             and "all_paths" in r  # indexed with every check (older indexes lack the hand-over facts)
             and (r.get("pack") or not with_pack)
         ]  # fmt: skip
-        return max(hits, key=lambda r: r.get("created_at") or "", default=None)
+        out: dict[str, dict[str, Any] | None] = dict.fromkeys(urls)
+        for u, m in wanted.items():
+            owner, name, ref = m[1].lower(), m[2].lower(), m[3] or None
+            hits = [
+                r for r in rows
+                if str(r.get("owner", "")).lower() == owner and str(r.get("name", "")).lower() == name
+                and (r.get("ref") or None) == ref
+            ]  # fmt: skip
+            out[u] = max(hits, key=lambda r: r.get("created_at") or "", default=None)
+        return out
 
     def month_left(self, now: dt.datetime | None = None, *, count: bool = False) -> None:
         """Refuse an index once this month's limit (monthly_indexes) or today's (daily_indexes) is used up; with
@@ -837,6 +850,7 @@ class CodeService:
             "questions": raw.questions,
         }
         self.db.patch("repos", repo["id"], {"pack": result})
+        LOOKUPS.clear()  # this repo now opens instantly: say so on this server's next lookup
         return result
 
     async def readiness(self, repo: dict[str, Any]) -> dict[str, Any]:
@@ -868,6 +882,7 @@ class CodeService:
             self.db.delete_blob(f"{repo_id}.{ext}")
         self._cache.pop(repo_id, None)
         self.db.delete("repos", repo_id)
+        LOOKUPS.clear()
 
 
 def preview_of(files: dict[str, str], langs: dict[str, int], readme: str) -> dict[str, Any]:
@@ -890,6 +905,11 @@ def preview_of(files: dict[str, str], langs: dict[str, int], readme: str) -> dic
         "sample": sorted(files)[::step][:40],
         "title": title[:120],
     }
+
+
+# Recent /lookup answers on this server: URLs → (expires at, answer). Cleared when a pack is written or a repo deleted.
+LOOKUP_TTL_S = 60
+LOOKUPS: dict[tuple[str, ...], tuple[float, dict[str, str | None]]] = {}
 
 
 def public(doc: dict[str, Any]) -> dict[str, Any]:
@@ -960,8 +980,20 @@ def add_tenant(svc: CodeService, repo_id: str, who: str, *, reused: bool) -> Non
 @router.post("/lookup")
 @limiter.limit("30/minute")
 def lookup(request: Request, body: LookupIn, svc: Code) -> dict[str, str | None]:
-    """For each URL, the id of a recent index whose pack is ready (it opens instantly), or None."""
-    return {u: (hit["id"] if (hit := svc.existing(u, with_pack=True)) else None) for u in body.urls}
+    """For each URL, the id of a recent index whose pack is ready (it opens instantly), or None.
+
+    Every start page asks this about the same example repos, so answers are kept for LOOKUP_TTL_S on each server:
+    a burst of visitors costs one read of the repository list, not one per visitor."""
+    key, now = tuple(body.urls), time.monotonic()
+    cached = LOOKUPS.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+    hits = svc.existing_many(body.urls, with_pack=True)
+    answer = {u: (hit["id"] if hit else None) for u, hit in hits.items()}
+    if len(LOOKUPS) >= 256:  # many different URL lists: start over rather than grow
+        LOOKUPS.clear()
+    LOOKUPS[key] = (now + LOOKUP_TTL_S, answer)
+    return answer
 
 
 @router.post("/claim")

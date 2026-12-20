@@ -512,3 +512,19 @@ def test_indexing_switched_off_says_so_plainly(app_client, monkeypatch):
     monkeypatch.setenv("CODELENS_MONTHLY_INDEXES", "0")
     data = parse_sse(app_client.post("/api/code/repos", json={"url": "https://github.com/acme/x"}).text)[-1][1]
     assert data["kind"] == "monthly_limit" and "isn't reading new repositories until 1 " in data["message"]
+
+
+def test_a_burst_of_start_pages_reads_the_repository_list_once(app_client):
+    c = app_client
+    svc = c.app.state.code
+    reads = []
+    real = svc.db.list
+    svc.db.list = lambda collection, **kw: (reads.append(collection), real(collection, **kw))[1]
+    urls = [
+        "https://github.com/pallets/itsdangerous",
+        "https://github.com/expressjs/morgan",
+        "https://github.com/pallets/markupsafe",
+    ]
+    for _ in range(20):  # twenty visitors' start pages, one server
+        assert c.post("/api/code/lookup", json={"urls": urls}).json() == dict.fromkeys(urls)
+    assert reads == ["repos"]  # one read for all three URLs, then the cached answer
