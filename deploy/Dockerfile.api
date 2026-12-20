@@ -1,0 +1,19 @@
+# CodeLens's API for a self-hosted install (docker-compose.yml at the repository root builds it).
+FROM python:3.12-slim
+
+WORKDIR /app
+COPY api/requirements.txt api/requirements.txt
+RUN pip install --no-cache-dir -r api/requirements.txt
+
+COPY core/py-core core/py-core
+COPY api api
+RUN pip install --no-cache-dir --no-deps ./core/py-core ./api
+
+# Indexes, SQLite files and the embedding model live in /data (a volume, so they survive upgrades). The model
+# (BAAI/bge-small-en-v1.5, about 130 MB) is fetched here, at build time, so the running server needs no internet
+# access for it.
+ENV DATA_DIR=/data
+RUN python -c "from fastembed import TextEmbedding; TextEmbedding(model_name='BAAI/bge-small-en-v1.5', cache_dir='/data/models')"
+
+EXPOSE 8200
+CMD ["uvicorn", "codelens.main:create_app", "--factory", "--host", "0.0.0.0", "--port", "8200", "--proxy-headers", "--forwarded-allow-ips", "*"]

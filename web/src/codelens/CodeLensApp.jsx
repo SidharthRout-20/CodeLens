@@ -6,16 +6,17 @@
  * hand over (a score with evidence, risks, a meeting plan, starter files) → ask anything, with answers that cite the
  * exact files and lines. A pack has its own link, so a team can hand it to every new joiner.
  */
-import { ArrowLeft, ArrowRight, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, CircleX, Code2, Copy, Download, ExternalLink, FileText, FolderGit2, House, MessageSquareCode, Printer, Route as RouteIcon, Send, ShieldCheck, Sparkles, Terminal, X } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Building2, Check, ChevronDown, CircleAlert, CircleCheck, CircleHelp, CircleX, Code2, Copy, Download, ExternalLink, FileText, FolderGit2, House, KeyRound, Lock, MessageSquareCode, Printer, Route as RouteIcon, Send, ShieldCheck, Sparkles, Terminal, Trash2, Upload, X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { Component, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import Markdown from 'react-markdown'
 import { Link, navigate, usePath } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, ProductShell, Spinner } from '@appcore/web/ui'
-import { errorText, get, post, streamPost } from '../http'
+import { del, errorText, get, keepPackKey, packKey, post, streamPost, uploadStream } from '../http'
 import MetricsPage from './MetricsPage'
 import RouterPage from './RouterPage'
 import { step as track } from './steps'
+import { compileRules, nameFromFile, trimZip } from './upload'
 
 const ACCENT = 'from-amber-500 via-orange-500 to-rose-500'
 const BASE = '/codelens'
@@ -26,6 +27,7 @@ const EXAMPLES = [
   { url: 'https://github.com/pallets/markupsafe', lang: 'Python', what: 'safe HTML strings' },
 ]
 const STAGES = {
+  prepare: 'Picking out the code files, in your browser',
   download: 'Downloading the code',
   read: 'Reading the files',
   chunk: 'Understanding the structure',
@@ -42,9 +44,12 @@ const CHAPTERS = [
   { id: 'ask', title: 'Ask anything', icon: MessageSquareCode, blurb: 'Answers with the exact files and lines.' },
 ]
 
+// Private code (an upload, or a repo shared through GitHub sign-in) has its own guide for running CodeLens in-house.
+const SELF_HOST = 'https://github.com/SidharthRout-20/CodeLens/blob/main/SELF-HOSTING.md'
 const blobUrl = (r, path, start, end) => `${r.url}/blob/HEAD/${path}${start ? `#L${start}${end ? `-L${end}` : ''}` : ''}`
 const ROUTER = `${BASE}/router` // the router observatory (RouterPage.jsx); repo ids are hex, so it never clashes
 const METRICS = `${BASE}/metrics` // the launch funnel, owner only and linked from nowhere (MetricsPage.jsx)
+const GITHUB = `${BASE}/github` // private repositories through GitHub sign-in (GithubPage below)
 const chapterFromHash = () => {
   const h = typeof location === 'undefined' ? '' : location.hash.slice(1)
   return CHAPTERS.some((c) => c.id === h) ? h : CHAPTERS[0].id
@@ -63,10 +68,11 @@ export default function CodeLensApp() {
   const path = usePath()
   const router = path === ROUTER || path.startsWith(`${ROUTER}/`)
   const metrics = path === METRICS
-  const id = router || metrics ? null : repoIdFrom(path)
+  const github = path === GITHUB || path === `${GITHUB}/`
+  const id = router || metrics || github ? null : repoIdFrom(path)
   return (
     <ProductShell name="CodeLens" tagline="Onboard onto any codebase in a week, without waiting for KT sessions" icon={Code2} right={<HeaderNav path={path} />}>
-      <Boundary key={router ? 'router' : metrics ? 'metrics' : (id ?? 'start')}>{router ? <RouterPage /> : metrics ? <MetricsPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
+      <Boundary key={router ? 'router' : metrics ? 'metrics' : github ? 'github' : (id ?? 'start')}>{router ? <RouterPage /> : metrics ? <MetricsPage /> : github ? <GithubPage /> : id ? <PackView key={id} id={id} /> : <Start />}</Boundary>
     </ProductShell>
   )
 }
@@ -157,13 +163,59 @@ class Boundary extends Component {
   }
 }
 
+/**
+ * Reading a repository into a pack, from any source (a GitHub link, an uploaded zip, a GitHub sign-in): the stages as
+ * the server reports them, what it found so far, and the pack page at the end. `send(onEvent, step)` starts the read.
+ */
+function useBuild() {
+  const [stages, setStages] = useState(null) // [{ stage, detail, done }] while building
+  const [found, setFound] = useState({}) // what the repo turned out to contain, shown while it keeps working
+  const [error, setError] = useState(null)
+  const run = useCallback(async (first, send, kind = 'link') => {
+    track('tried')
+    track('build_started', kind)
+    setError(null)
+    setStages([])
+    setFound(first)
+    const step = (stage, detail = '') => setStages((s) => [...(s ?? []).map((x) => ({ ...x, done: true })), { stage, detail, done: false }])
+    try {
+      let repo = null
+      let reused = false
+      let failed = null
+      await send((ev) => {
+        if (ev.event === 'stage') step(String(ev.stage), String(ev.detail ?? ''))
+        else if (ev.event === 'preview' || ev.event === 'found') setFound((f) => ({ ...f, ...ev }))
+        else if (ev.event === 'progress') setFound((f) => ({ ...f, embedded: ev.done, total: ev.total }))
+        else if (ev.event === 'done') {
+          repo = ev.repo
+          reused = !!ev.reused
+        }
+        // Kept, not thrown: the shared SSE parser swallows errors thrown in this callback, which turned every
+        // failure into the "too big" message below.
+        else if (ev.event === 'error') failed = ev
+      }, step)
+      if (failed) throw Object.assign(new Error(String(failed.message)), { retryAfter: failed.retry_after ?? null, kind: failed.kind ?? null })
+      // The stream can end without a result when the server runs out of time or memory on a big repo.
+      if (!repo) throw new Error('The server stopped before it finished reading this repository. It may be too big for the free server: try a smaller one, or one of the examples.')
+      step('pack')
+      await post(`/api/code/repos/${repo.id}/pack`).catch(() => null) // the pack page retries if this fails
+      track('build_done', kind !== 'link' ? kind : reused ? 'reused' : 'new')
+      navigate(`${BASE}/${repo.id}`)
+    } catch (e) {
+      setStages(null)
+      setError(failureOf(e))
+      if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
+      else track('build_failed', e?.kind || (kind !== 'link' ? kind : 'error'))
+    }
+  }, [])
+  return { stages, found, error, setError, run }
+}
+
 // ── 1. Start: one input, examples, packs already built ─────────────────────────
 function Start() {
   const [url, setUrl] = useState('')
   const [repos, setRepos] = useState(null)
-  const [stages, setStages] = useState(null) // [{ stage, detail, done }] while building
-  const [found, setFound] = useState({}) // what the repo turned out to contain, shown while it keeps working
-  const [error, setError] = useState(null)
+  const { stages, found, error, run } = useBuild()
   const [ready, setReady] = useState({}) // example URL → id of a pack that's already written (opens instantly)
   useEffect(() => void get('/api/code/repos').then(setRepos).catch(() => setRepos([])), [])
   useEffect(() => void post('/api/code/lookup', { urls: EXAMPLES.map((x) => x.url) }).then(setReady).catch(() => {}), [])
@@ -175,43 +227,23 @@ function Start() {
     void build(x.url)
   }
 
-  const build = async (target) => {
-    track('tried')
-    track('build_started')
-    setError(null)
-    setStages([])
-    setFound({ repo: target.trim().replace(/^https:\/\/github\.com\//, '') })
-    const step = (stage, detail = '') => setStages((s) => [...(s ?? []).map((x) => ({ ...x, done: true })), { stage, detail, done: false }])
-    try {
-      let repo = null
-      let reused = false
-      let failed = null
-      await streamPost('/api/code/repos', { url: target.trim() }, (ev) => {
-        if (ev.event === 'stage') step(String(ev.stage), String(ev.detail ?? ''))
-        else if (ev.event === 'preview' || ev.event === 'found') setFound((f) => ({ ...f, ...ev }))
-        else if (ev.event === 'progress') setFound((f) => ({ ...f, embedded: ev.done, total: ev.total }))
-        else if (ev.event === 'done') {
-          repo = ev.repo
-          reused = !!ev.reused
-        }
-        // Kept, not thrown: the shared SSE parser swallows errors thrown in this callback, which turned every
-        // failure into the "too big" message below.
-        else if (ev.event === 'error') failed = ev
-      })
-      if (failed) throw Object.assign(new Error(String(failed.message)), { retryAfter: failed.retry_after ?? null, kind: failed.kind ?? null })
-      // The stream can end without a result when the server runs out of time or memory on a big repo.
-      if (!repo) throw new Error('The server stopped before it finished reading this repository. It may be too big for the free server: try a smaller one, or one of the examples.')
-      step('pack')
-      await post(`/api/code/repos/${repo.id}/pack`).catch(() => null) // the pack page retries if this fails
-      track('build_done', reused ? 'reused' : 'new')
-      navigate(`${BASE}/${repo.id}`)
-    } catch (e) {
-      setStages(null)
-      setError(failureOf(e))
-      if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
-      else track('build_failed', e?.kind || 'error')
-    }
+  const build = (target) => run({ repo: target.trim().replace(/^https:\/\/github\.com\//, '') }, (onEvent) => streamPost('/api/code/repos', { url: target.trim() }, onEvent))
+
+  /** A private repository as a zip: trimmed in the browser to the files CodeLens reads, then uploaded. */
+  const upload = (file) => {
+    const name = nameFromFile(file.name)
+    return run({ repo: `private/${name}`, upload: true }, async (onEvent, step) => {
+      step('prepare', file.name)
+      const rules = compileRules(await get('/api/code/upload/rules'))
+      const { bytes, kept, size } = trimZip(new Uint8Array(await file.arrayBuffer()), rules)
+      if (!kept) throw new Error('That zip has no code files CodeLens reads (Python, JavaScript, TypeScript, Go, Java and more).')
+      if (size > rules.max_upload_mb * 1024 * 1024) {
+        throw new Error(`Even trimmed to its code, this repository is ${(size / 1048576).toFixed(1)} MB; the online version takes up to ${rules.max_upload_mb} MB. Zip a smaller part of it (one service or folder), or run CodeLens inside your company, where there is no such limit.`)
+      }
+      await uploadStream(`/api/code/upload?name=${encodeURIComponent(name)}`, bytes, onEvent)
+    }, 'upload')
   }
+
   const readyExamples = EXAMPLES.filter((x) => ready[x.url])
 
   if (stages) return <Building stages={stages} found={found} />
@@ -243,6 +275,7 @@ function Start() {
             ))}
           </div>
         </div>
+        <PrivateRow onUpload={(f) => void upload(f)} />
         {error?.retryAfter ? (
           <LimitNote key={error.text} message={error.text} retryAfter={error.retryAfter} onRetry={url.trim() ? () => void build(url) : undefined}>
             {readyExamples.length > 0 && (
@@ -274,11 +307,123 @@ function Start() {
       )}
       <WhatYouGet />
       <p className="text-center text-[12px] text-ink-500">
-        Public repositories only, up to 40 MB. Nothing is pushed to the repo; CodeLens only reads it. Visits are counted without cookies or anything personal.
+        Public repositories by link, up to 40 MB; private ones by upload, or inside your company. Nothing is pushed to the repo; CodeLens only reads it. Visits are counted without cookies or anything personal.
       </p>
       <p className="text-center text-[12.5px]">
         <button type="button" onClick={() => navigate(ROUTER)} className="inline-flex items-center gap-1 text-ink-400 hover:text-white"><RouteIcon className="size-3.5" /> How CodeLens picks its AI model, and how that's going <ArrowRight className="size-3.5" /></button>
       </p>
+    </div>
+  )
+}
+
+/**
+ * Private code, three ways: upload a zip now (the pack is private: only you, and whoever you share its link with,
+ * can open it), GitHub sign-in to pick private repos (once it's switched on), or CodeLens inside your company.
+ */
+function PrivateRow({ onUpload }) {
+  const input = useRef(null)
+  const [options, setOptions] = useState(null) // { github: { enabled, connected } } from the server
+  useEffect(() => void get('/api/code/github/options').then((github) => setOptions({ github })).catch(() => setOptions(null)), [])
+  return (
+    <div className="mt-4 border-t border-white/[0.06] pt-4">
+      <p className="flex items-start gap-1.5 text-[12.5px] text-ink-500"><Lock className="mt-[2px] size-3.5 shrink-0" /> Private repository? Its pack stays private: only you, and people you share its link with, can open it.</p>
+      <div className="mt-2 grid gap-2 sm:grid-cols-3">
+        <button type="button" className="chip w-full justify-center !py-1.5 !text-[12px]" onClick={() => input.current?.click()} title="A .zip of the repository: GitHub's Code → Download ZIP, or git archive. Only the code files leave your computer.">
+          <Upload className="size-3.5 shrink-0" /> Upload a .zip
+        </button>
+        <input ref={input} type="file" accept=".zip,application/zip" className="hidden" aria-label="Upload a zip of a private repository" onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ''; if (f) onUpload(f) }} />
+        {options?.github?.enabled ? (
+          <a href={options.github.connected ? GITHUB : '/api/code/github/start'} onClick={options.github.connected ? (e) => { e.preventDefault(); navigate(GITHUB) } : undefined} className="chip w-full justify-center !py-1.5 !text-[12px]" title="Sign in with GitHub and choose which private repositories CodeLens may read">
+            <KeyRound className="size-3.5 shrink-0" /> {options.github.connected ? 'Your GitHub repos' : 'Sign in with GitHub'}
+          </a>
+        ) : (
+          <span className="chip w-full cursor-default justify-center !py-1.5 !text-[12px] opacity-60" title="Coming soon: sign in with GitHub and choose which private repositories CodeLens may read">
+            <KeyRound className="size-3.5 shrink-0" /> GitHub sign-in · soon
+          </span>
+        )}
+        <a href={SELF_HOST} target="_blank" rel="noopener noreferrer" className="chip w-full justify-center !py-1.5 !text-[12px]" title="Run CodeLens on your own servers, with your own AI model: the code never leaves the company">
+          <Building2 className="size-3.5 shrink-0" /> Run it in your company
+        </a>
+      </div>
+    </div>
+  )
+}
+
+const SIGNIN_PROBLEMS = {
+  'signin-expired': 'That sign-in took too long, or started in another tab. Sign in again.',
+  'signin-failed': "GitHub didn't confirm the sign-in. Try again.",
+}
+
+/** Private repositories through GitHub sign-in: the ones the person chose for CodeLens, each a click from a pack. */
+function GithubPage() {
+  const { stages, found, error, run } = useBuild()
+  const [list, setList] = useState(null) // { repos, choose_url }
+  const [status, setStatus] = useState('loading') // loading · off · signed-out · ready · failed
+  const [problem, setProblem] = useState(() => SIGNIN_PROBLEMS[new URLSearchParams(location.search).get('problem')] ?? null)
+  const [filter, setFilter] = useState('')
+  const load = useCallback(() => {
+    get('/api/code/github/repos')
+      .then((r) => { setList(r); setStatus('ready') })
+      .catch((e) => {
+        if (e?.status === 404) setStatus('off')
+        else if (e?.status === 401) setStatus('signed-out')
+        else { setProblem(errorText(e)); setStatus('failed') }
+      })
+  }, [])
+  useEffect(() => {
+    if (location.search) window.history.replaceState(null, '', location.pathname)
+    load()
+  }, [load])
+  const build = (full) => run({ repo: full }, (onEvent) => streamPost('/api/code/github/index', { full_name: full }, onEvent), 'github')
+  const signOut = () => void post('/api/code/github/signout').finally(() => { setList(null); setStatus('signed-out') })
+
+  if (stages) return <Building stages={stages} found={found} />
+  const shown = (list?.repos ?? []).filter((r) => r.full_name.toLowerCase().includes(filter.trim().toLowerCase()))
+  return (
+    <div className="mx-auto max-w-3xl space-y-5 py-4">
+      <BackLink />
+      <header>
+        <h1 className="flex items-center gap-2 text-[24px] font-semibold text-white"><Lock className="size-5 text-amber-300" /> Private repositories from GitHub</h1>
+        <p className="mt-1.5 text-[14px] text-ink-400">
+          CodeLens reads only the repositories you choose for it on GitHub, and only reads them. Each pack is private: only you, and people you share its link with, can open it. The sign-in lasts 8 hours and CodeLens doesn't store it.
+        </p>
+      </header>
+      {problem && <ErrorNote message={problem} />}
+      {error?.retryAfter ? <LimitNote key={error.text} message={error.text} retryAfter={error.retryAfter} /> : <ErrorNote message={error?.text} />}
+      {status === 'loading' && <Spinner label="Asking GitHub for your repositories…" />}
+      {status === 'off' && (
+        <Card><p className="text-[14px] text-ink-300">GitHub sign-in isn't switched on yet. Meanwhile, <Link to={BASE} className="text-white underline">upload a zip</Link> of the repository from the start page: its pack is just as private.</p></Card>
+      )}
+      {status === 'signed-out' && (
+        <Card className="py-8 text-center">
+          <a href="/api/code/github/start" className={`inline-flex items-center gap-2 rounded-full bg-gradient-to-r ${ACCENT} px-5 py-2.5 text-[14px] font-semibold text-on-accent`}><KeyRound className="size-4" /> Sign in with GitHub</a>
+          <p className="mt-3 text-[12.5px] text-ink-500">On GitHub you choose which repositories CodeLens may read. You can change that, or remove CodeLens, any time in your GitHub settings.</p>
+        </Card>
+      )}
+      {status === 'ready' && list && (
+        <Card className="space-y-3">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="flex-1 text-[13px] font-semibold text-ink-300">{list.repos.length} {list.repos.length === 1 ? 'repository' : 'repositories'} you chose for CodeLens</p>
+            <a href={list.choose_url} className="chip" target="_blank" rel="noopener noreferrer"><ExternalLink className="size-3.5" /> Choose repositories</a>
+            <button type="button" className="chip" onClick={signOut}>Sign out</button>
+          </div>
+          {list.repos.length > 6 && <input className={`${inputClass} w-full`} value={filter} onChange={(e) => setFilter(e.target.value)} placeholder="Filter by name" aria-label="Filter repositories" />}
+          {list.repos.length === 0 ? (
+            <p className="text-[13.5px] text-ink-400">None yet. <a href={list.choose_url} className="text-white underline" target="_blank" rel="noopener noreferrer">Choose which repositories CodeLens may read</a>, then <button type="button" className="text-white underline" onClick={() => { setStatus('loading'); load() }}>refresh this list</button>.</p>
+          ) : (
+            <ul className="divide-y divide-white/[0.06]">
+              {shown.map((r) => (
+                <li key={r.full_name} className="flex items-center gap-3 py-2.5">
+                  <FolderGit2 className="size-4 shrink-0 text-amber-300" />
+                  <span className="min-w-0 flex-1 truncate text-[14px] text-white">{r.full_name}</span>
+                  {r.private && <span className="hidden shrink-0 items-center gap-1 text-[11.5px] text-ink-500 sm:inline-flex"><Lock className="size-3" /> private</span>}
+                  <button type="button" className="chip shrink-0" onClick={() => build(r.full_name)}>Build pack <ArrowRight className="size-3.5" /></button>
+                </li>
+              ))}
+            </ul>
+          )}
+        </Card>
+      )}
     </div>
   )
 }
@@ -341,7 +486,9 @@ function Building({ stages, found }) {
     const t = setInterval(() => setFile((i) => (i + 1) % sample.length), 450)
     return () => clearInterval(t)
   }, [sample.length])
-  const keys = Object.keys(STAGES)
+  // The browser-side step shows only for an upload, and an upload isn't a download.
+  const keys = Object.keys(STAGES).filter((k) => k !== 'prepare' || found.upload)
+  const label = (k) => (k === 'download' && found.upload ? 'Uploading the code, privately' : STAGES[k])
   const doneCount = stages.filter((s) => s.done).length
   // Steps, with the long embedding step filled in as its pieces are done.
   const current = stages.at(-1)
@@ -366,7 +513,7 @@ function Building({ stages, found }) {
               </motion.p>
             </AnimatePresence>
             <p className="mt-2 text-[12px] text-ink-500">
-              {current?.stage === 'embed' && found.total ? `Indexed ${found.embedded} of ${found.total} pieces of code` : STAGES[current?.stage] ?? 'Starting…'}
+              {current?.stage === 'embed' && found.total ? `Indexed ${found.embedded} of ${found.total} pieces of code` : (current ? label(current.stage) : 'Starting…')}
             </p>
           </div>
         </div>
@@ -413,7 +560,7 @@ function Building({ stages, found }) {
             return (
               <li key={key} className={`flex items-center gap-2.5 text-[13px] ${s ? 'text-ink-100' : 'text-ink-600'}`}>
                 <span className="grid size-5 place-items-center">{s?.done ? <Check className="size-3.5 text-emerald-300" /> : s ? <motion.span className="size-2 rounded-full bg-amber-300" animate={{ opacity: [1, 0.3, 1] }} transition={{ duration: 1, repeat: Infinity }} /> : <span className="size-1.5 rounded-full bg-ink-600" />}</span>
-                {STAGES[key]}
+                {label(key)}
               </li>
             )
           })}
@@ -450,7 +597,16 @@ function Fact({ label, children }) {
 }
 
 // ── 2. The pack, as a story in chapters ─────────────────────────────────────────
+/** A private pack's share link ends in #key=…: keep the key in this browser and tidy the address (runs before loading). */
+function takeKeyFromLink(id) {
+  const key = typeof location === 'undefined' ? null : location.hash.match(/^#key=([\w-]{20,64})$/)?.[1]
+  if (!key) return
+  keepPackKey(id, key)
+  window.history.replaceState(null, '', location.pathname)
+}
+
 function PackView({ id }) {
+  useState(() => takeKeyFromLink(id))
   const [repo, setRepo] = useState(null)
   const [pack, setPack] = useState(null)
   const [error, setError] = useState(null)
@@ -466,9 +622,11 @@ function PackView({ id }) {
       if (e?.retryAfter) track('limit_shown', e.kind || 'limit')
     })
   }, [id])
+  // Bumped when a share link's key arrives in a tab already on this pack: only the # changed, so nothing reloaded.
+  const [keyArrived, setKeyArrived] = useState(0)
   useEffect(() => {
     get(`/api/code/repos/${id}`).then((r) => { setRepo(r); track('pack_viewed'); loadPack() }).catch((e) => setError(failureOf(e)))
-  }, [id, loadPack])
+  }, [id, loadPack, keyArrived])
 
   const tabs = useRef(null)
   // On narrow screens the chapter bar scrolls: keep the open chapter in view (a deep link may open on the last one).
@@ -477,10 +635,17 @@ function PackView({ id }) {
     tabs.current?.querySelector('[aria-current="step"]')?.scrollIntoView({ block: 'nearest', inline: 'center' })
   }, [chapter, repo])
   useEffect(() => {
-    const sync = () => setChapter(chapterFromHash())
+    const sync = () => {
+      if (/^#key=/.test(location.hash)) {
+        takeKeyFromLink(id)
+        setError(null)
+        setKeyArrived((n) => n + 1)
+      }
+      setChapter(chapterFromHash())
+    }
     window.addEventListener('hashchange', sync)
     return () => window.removeEventListener('hashchange', sync)
-  }, [])
+  }, [id])
   const go = (c) => {
     track('chapter_opened', c)
     if (c !== CHAPTERS[0].id) track('read_on')
@@ -488,7 +653,10 @@ function PackView({ id }) {
     window.history.replaceState(null, '', c === CHAPTERS[0].id ? location.pathname : `#${c}`)
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
-  const share = () => void navigator.clipboard.writeText(location.href).then(() => { track('share_copied'); setCopied(true); setTimeout(() => setCopied(false), 1800) })
+  // A private pack's link carries its key after a # (browsers never send that part to a server).
+  const shareKey = repo?.private ? repo.share_key || packKey(id) : ''
+  const link = shareKey ? `${location.origin}${BASE}/${id}#key=${shareKey}` : location.href
+  const share = () => void navigator.clipboard.writeText(link).then(() => { track('share_copied', repo?.private ? 'private' : 'public'); setCopied(true); setTimeout(() => setCopied(false), 1800) })
 
   if (error && !repo) return <div className="mx-auto max-w-md py-10"><ErrorNote message={error.text} /><BackLink /></div>
   if (!repo) return <Spinner label="Opening the onboarding pack…" />
@@ -503,10 +671,13 @@ function PackView({ id }) {
         <BackLink />
         <div className="flex flex-wrap items-center gap-3">
           <div className="min-w-0 basis-full sm:basis-0 sm:flex-1">
-            <h1 className="truncate text-[22px] font-semibold text-white">{repo.owner}/{repo.name}</h1>
+            <h1 className="flex items-center gap-2 text-[22px] font-semibold text-white">
+              <span className="truncate">{repo.owner}/{repo.name}</span>
+              {repo.private && <span className="inline-flex shrink-0 items-center gap-1 rounded-full border border-white/10 px-2 py-0.5 text-[11px] font-medium text-ink-300" title="Only you, and people you share its link with, can open this pack"><Lock className="size-3" /> Private</span>}
+            </h1>
             <p className="text-[12.5px] text-ink-400">
               Onboarding pack · {repo.files.length} files · {Object.keys(repo.languages).slice(0, 3).join(', ')}
-              {readOn(repo.created_at) && <span title="When CodeLens read the code from GitHub"> · read {readOn(repo.created_at)}</span>}
+              {readOn(repo.created_at) && <span title={repo.url ? 'When CodeLens read the code from GitHub' : 'When the code was uploaded'}> · read {readOn(repo.created_at)}</span>}
             </p>
             {partial(repo.coverage) && (
               <p className="mt-1 text-[12.5px] text-amber-300">
@@ -514,9 +685,10 @@ function PackView({ id }) {
               </p>
             )}
           </div>
-          <button type="button" onClick={share} className="chip">{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />} {copied ? 'Link copied' : 'Share with a new joiner'}</button>
+          <button type="button" onClick={share} className="chip" title={repo.private ? 'The link includes the key that opens this private pack: share it only with people who may read the code' : undefined}>{copied ? <Check className="size-3.5" /> : <Copy className="size-3.5" />} {copied ? 'Link copied' : 'Share with a new joiner'}</button>
           <HandoverButton id={id} />
-          <a href={repo.url} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3.5" /> GitHub</a>
+          {repo.url && <a href={repo.url} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3.5" /> GitHub</a>}
+          {repo.private && repo.share_key && <DeleteButton id={id} />}
         </div>
       </div>
 
@@ -571,6 +743,26 @@ function PackView({ id }) {
       )}
       {file && <CodeViewer repo={repo} file={file} onClose={() => setFile(null)} />}
     </div>
+  )
+}
+
+/** The owner of a private pack can remove it, with its code, from CodeLens: one click to ask, a second to confirm. */
+function DeleteButton({ id }) {
+  const [state, setState] = useState('idle') // idle → confirm → deleting; an error goes back to confirm
+  const [error, setError] = useState(null)
+  const remove = () => {
+    setState('deleting')
+    del(`/api/code/repos/${id}`).then(() => navigate(BASE)).catch((e) => { setError(errorText(e)); setState('confirm') })
+  }
+  if (state === 'idle') return <button type="button" className="chip" onClick={() => setState('confirm')}><Trash2 className="size-3.5" /> Delete</button>
+  return (
+    <span className="inline-flex items-center gap-1.5" role="group" aria-label="Delete this private pack">
+      <button type="button" className="chip !border-rose-400/40 !text-rose-200" disabled={state === 'deleting'} onClick={remove} title={error || 'Deletes the pack and the stored code. Links to it stop working.'}>
+        <Trash2 className="size-3.5" /> {state === 'deleting' ? 'Deleting…' : 'Delete the pack and its code'}
+      </button>
+      <button type="button" className="chip" onClick={() => { setState('idle'); setError(null) }} aria-label="Keep it"><X className="size-3.5" /></button>
+      {error && <span role="alert" className="text-[12px] text-rose-300">{error}</span>}
+    </span>
   )
 }
 
@@ -1046,7 +1238,7 @@ function AnswerBlock({ repo, t, open }) {
                 <li key={s.n} className="flex items-center gap-2 text-[12.5px]">
                   <span className="w-6 text-ink-500">[{s.n}]</span>
                   <button type="button" onClick={() => open(s.path, s.start, s.end)} className="truncate font-mono text-amber-200 hover:underline">{s.path}:{s.start}-{s.end}</button>
-                  <a href={blobUrl(repo, s.path, s.start, s.end)} target="_blank" rel="noopener noreferrer" aria-label="Open on GitHub" className="text-ink-500 hover:text-white"><ExternalLink className="size-3" /></a>
+                  {repo.url && <a href={blobUrl(repo, s.path, s.start, s.end)} target="_blank" rel="noopener noreferrer" aria-label="Open on GitHub" className="text-ink-500 hover:text-white"><ExternalLink className="size-3" /></a>}
                 </li>
               ))}
             </ul>
@@ -1074,7 +1266,7 @@ function CodeViewer({ repo, file, onClose }) {
         <div className="flex items-center gap-2 border-b border-white/[0.07] px-4 py-3">
           <Code2 className="size-4 text-amber-300" />
           <p className="min-w-0 flex-1 truncate font-mono text-[13px] text-white">{file.path}</p>
-          <a href={blobUrl(repo, file.path, file.start, file.end)} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3" /> GitHub</a>
+          {repo.url && <a href={blobUrl(repo, file.path, file.start, file.end)} target="_blank" rel="noopener noreferrer" className="chip"><ExternalLink className="size-3" /> GitHub</a>}
           <button type="button" aria-label="Close" onClick={onClose} className="grid size-7 place-items-center rounded-full text-ink-400 hover:text-white"><X className="size-4" /></button>
         </div>
         <div className="min-h-0 flex-1 overflow-auto">

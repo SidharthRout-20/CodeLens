@@ -6,6 +6,11 @@ Paste a public GitHub repository. CodeLens reads the code and gives you an onboa
 how it fits together, what to read first, a plan for your first week, a hand-over readiness check, and answers to
 any question with the exact files and lines.
 
+**Private code** comes in three ways: upload a zip, sign in with GitHub and choose repositories, or run CodeLens inside
+your company (Docker, with your own model if the code must not leave your network). A private pack is never reused
+for anyone else and opens only for its owner or someone they share its link with. See
+[SELF-HOSTING.md](SELF-HOSTING.md).
+
 ## How it works
 
 ```
@@ -39,6 +44,7 @@ Limits, sized for a Vercel Hobby function (300 s, one vCPU, 4 Active CPU-hours a
 | `CODELENS_MAX_CHUNKS` | 300 | Indexing finishes in about 2 minutes. A bigger repository keeps each file's first piece it can and says how much is searchable. |
 | `CODELENS_MONTHLY_INDEXES` | 60 | At most about 2 CPU-hours a month. Past it, CodeLens says when indexing reopens; indexed repositories keep working. |
 | Archive size | 40 MB | Read in memory. |
+| Uploaded zip | 4 MB once trimmed (`CODELENS_UPLOAD_MB`) | Vercel takes at most 4.5 MB per request; the browser sends only the files CodeLens reads. |
 | Index kept | 30 days after last opened | The free database is small. |
 
 ## Layout

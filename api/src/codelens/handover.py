@@ -194,7 +194,8 @@ def markdown(
     out: list[str] = [
         f"# Hand-over: {repo['owner']}/{repo['name']}",
         "",
-        f"_Prepared with CodeLens on {_date(now)} from <{repo['url']}>"
+        f"_Prepared with CodeLens on {_date(now)} from "
+        + (f"<{repo['url']}>" if repo.get("url") else "an uploaded archive (private)")
         + (f" (branch `{repo['ref']}`)" if repo.get("ref") else "")
         + ". Every file path below exists in the indexed code; commands are copied from the README. Sections marked "
         "**To fill in** need the outgoing owner._",
@@ -740,7 +741,8 @@ def to_html(
     ]
     cover = (
         "<div class=cover><p class=eyebrow>Knowledge transfer</p><h1>Hand-over document</h1>"
-        f'<p class=sub>{e(name)}</p><p class=url><a href="{e(repo["url"])}">{e(repo["url"])}</a></p>'
+        f"<p class=sub>{e(name)}</p>"
+        + (f'<p class=url><a href="{e(repo["url"])}">{e(repo["url"])}</a></p>' if repo.get("url") else "")
         + "<div class=kpis>"
         + "".join(f"<div class=kpi><b>{v}</b><span>{k}</span></div>" for v, k in kpis)
         + "</div>"

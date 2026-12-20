@@ -28,3 +28,6 @@ coverage/
 .DS_Store
 Thumbs.db
 .vercel/
+
+# Self-hosted settings (deploy/codelens.env.example is the template)
+deploy/codelens.env

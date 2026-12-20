@@ -1,0 +1,31 @@
+# CodeLens inside your company: the web app on http://localhost:8080, the API behind it, data in a volume.
+#   cp deploy/codelens.env.example deploy/codelens.env   # then fill it in
+#   docker compose up -d --build
+# With a model of your own (code never leaves your network): docker compose --profile ollama up -d --build
+# Full guide: SELF-HOSTING.md
+services:
+  api:
+    build: { context: ., dockerfile: deploy/Dockerfile.api }
+    env_file: deploy/codelens.env
+    volumes:
+      - codelens-data:/data
+    restart: unless-stopped
+
+  web:
+    build: { context: ., dockerfile: deploy/Dockerfile.web }
+    ports:
+      - "8080:80"
+    depends_on:
+      - api
+    restart: unless-stopped
+
+  ollama:
+    image: ollama/ollama
+    profiles: ["ollama"]
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+
+volumes:
+  codelens-data:
+  ollama-models:

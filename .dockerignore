@@ -1,0 +1,12 @@
+# Kept out of the image builds: installs, build output, local data and secrets.
+**/node_modules
+**/.venv
+**/__pycache__
+**/.pytest_cache
+**/.ruff_cache
+web/dist
+api/data
+.env
+**/.env
+deploy/codelens.env
+.git

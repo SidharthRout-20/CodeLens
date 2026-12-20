@@ -31,6 +31,7 @@ import logging
 import os
 import posixpath
 import re
+import secrets
 import time
 import zipfile
 from collections.abc import AsyncIterator
@@ -60,6 +61,11 @@ REPO_URL = re.compile(
     r"^https://github\.com/([A-Za-z0-9][\w.-]{0,38})/([\w.-]{1,100}?)(?:\.git)?(?:/tree/([\w./-]{1,100}))?/?$"
 )
 MAX_ZIP_MB = 40
+# A private repository can come as an upload. One request to the hosted app carries at most 4.5 MB (Vercel), so the
+# browser first trims the zip to the files CodeLens reads (see /upload/rules); self-hosted, set CODELENS_UPLOAD_MB.
+UPLOAD_MB = 4
+UPLOAD_NAME = re.compile(r"^[A-Za-z0-9][\w.-]{0,99}$")
+PRIVATE_OWNER = "private"  # an uploaded archive has no GitHub owner: its pack is listed as private/<name>
 MAX_FILES = 1500
 MAX_FILE_KB = 160
 # The default, measured on the deployed backend (17 Dec 2026): embedding runs at 2.4-3.2 pieces a second after ~20 s
@@ -352,6 +358,11 @@ def daily_indexes() -> int:
     return _count_setting("CODELENS_DAILY_INDEXES", DAILY_INDEXES)
 
 
+def upload_mb() -> int:
+    """UPLOAD_MB, or CODELENS_UPLOAD_MB (self-hosted, where no 4.5 MB request limit applies), at most MAX_ZIP_MB."""
+    return min(_count_setting("CODELENS_UPLOAD_MB", UPLOAD_MB) or UPLOAD_MB, MAX_ZIP_MB)
+
+
 def limit_reached(message: str, kind: str, retry_after: float) -> HTTPException:
     """429 with what to show: the sentence, why (kind), and in how many seconds it opens again."""
     seconds = max(1, int(retry_after))
@@ -615,6 +626,7 @@ class CodeService:
         rows = [
             r for r in self.db.list("repos", limit=10_000)
             if (r.get("created_at") or "") >= since
+            and not r.get("private")  # a private repository's index is only ever its owner's
             and "all_paths" in r  # indexed with every check (older indexes lack the hand-over facts)
             and (r.get("pack") or not with_pack)
         ]  # fmt: skip
@@ -700,9 +712,30 @@ class CodeService:
             yield {"event": "done", "repo": public(hit), "reused": True}
             return
         self.month_left()
-        cpu0 = time.process_time()  # this server's CPU spent on the index: what the monthly limit is set from
         yield {"event": "stage", "stage": "download", "detail": f"{owner}/{name}"}
         blob = await self.download(owner, name, ref)
+        async for ev in self.read_archive(
+            blob, owner=owner, name=name, ref=ref, url=f"https://github.com/{owner}/{name}"
+        ):
+            yield ev
+
+    async def index_upload(self, blob: bytes, name: str) -> AsyncIterator[dict[str, Any]]:
+        """A private repository uploaded as a zip. Its pack is never reused for anyone else, and opens only for whoever
+        uploaded it or someone they gave its link (with its key) to."""
+        if not UPLOAD_NAME.match(name):
+            raise HTTPException(422, "Name it with letters, digits, dots, dashes or underscores.")
+        if not zipfile.is_zipfile(io.BytesIO(blob)):
+            raise HTTPException(422, "That file isn't a zip archive.")
+        self.month_left()
+        yield {"event": "stage", "stage": "download", "detail": f"{name}: uploaded, private"}
+        async for ev in self.read_archive(blob, owner=PRIVATE_OWNER, name=name, ref=None, url=None, private=True):
+            yield ev
+
+    async def read_archive(
+        self, blob: bytes, *, owner: str, name: str, ref: str | None, url: str | None, private: bool = False
+    ) -> AsyncIterator[dict[str, Any]]:
+        """Everything after the download: read the files, chunk, embed, map imports, and save the index."""
+        cpu0 = time.process_time()  # this server's CPU spent on the index: what the monthly limit is set from
         yield {"event": "stage", "stage": "read", "detail": f"{len(blob) / 1e6:.1f} MB archive"}
         stats: dict[str, int] = {}
         files, readme = await asyncio.to_thread(read_zip, blob, stats)
@@ -747,11 +780,13 @@ class CodeService:
         doc = self.db.put(
             "repos",
             {
-                "owner": owner, "name": name, "ref": ref, "url": f"https://github.com/{owner}/{name}",
+                "owner": owner, "name": name, "ref": ref, "url": url,
                 "files": sorted(files), "file_lines": {p: t.count("\n") + 1 for p, t in files.items()},
                 "edges": edges, "languages": dict(sorted(langs.items(), key=lambda kv: -kv[1])),
                 "chunks": len(chunks), "coverage": cover, "readme": readme[:6000], "tour": None, "pack": None,
                 "cpu_s": cpu_s, **extra,
+                # Private: kept out of reuse and lookups; the key lets the owner share it (only they are told it).
+                **({"private": True, "share_key": secrets.token_urlsafe(24)} if private else {}),
             },
             id=repo_id,
         )  # fmt: skip
@@ -913,8 +948,9 @@ LOOKUPS: dict[tuple[str, ...], tuple[float, dict[str, str | None]]] = {}
 
 
 def public(doc: dict[str, Any]) -> dict[str, Any]:
-    # tenants: whose list it's on (hashed ids), nobody else's business.
-    return {k: v for k, v in doc.items() if k not in ("readme", "file_lines", "pack", "all_paths", "meta", "tenants")}
+    # tenants: whose list it's on (hashed ids), nobody else's business. share_key: only its owner is told it (get_repo).
+    hidden = ("readme", "file_lines", "pack", "all_paths", "meta", "tenants", "share_key")
+    return {k: v for k, v in doc.items() if k not in hidden}
 
 
 # ── API ───────────────────────────────────────────────────────────────────
@@ -926,15 +962,34 @@ Code = Annotated[CodeService, Depends(get_code)]
 router = APIRouter(prefix="/api/code", tags=["codelens"])
 
 
-def _repo(svc: CodeService, repo_id: str) -> dict[str, Any]:
+def caller(request: Request) -> str | None:
+    """Who is asking, when they say (the signed-in account, else this browser); None for nobody. Never 401s."""
+    return account(request, request.headers.get("authorization")) or browser(request.headers.get("x-visitor"))
+
+
+def can_open(doc: dict[str, Any], who: str | None, key: str | None) -> bool:
+    """Public GitHub code opens for anyone with the link. A private repository opens for whoever indexed it, or for
+    a request carrying its share key (the owner's "Share with a new joiner" link puts it after a #, so it never
+    reaches a server log)."""
+    if not doc.get("private"):
+        return True
+    if who and who in (doc.get("tenants") or []):
+        return True
+    want = doc.get("share_key") or ""
+    return bool(key and want and secrets.compare_digest(key.encode(), want.encode()))
+
+
+def _repo(svc: CodeService, repo_id: str, request: Request) -> dict[str, Any]:
+    """The repository, if this request may open it. A private one it may not open answers 404, as if it weren't there."""
     doc = svc.db.get("repos", repo_id[:40])
-    if doc is None:
+    # Who is asking is looked up only for private code: an expired sign-in never blocks a public pack.
+    if doc is None or doc.get("private") and not can_open(doc, caller(request), request.headers.get("x-pack-key")):
         raise HTTPException(404, "Repository not indexed.")
     return doc
 
 
-# Whose list a repository is on. Indexed code is public GitHub code, so a repo page opens for anyone with its link
-# (share it with a new joiner); the list and deleting are per person (identity.py).
+# Whose list a repository is on. Public GitHub code opens for anyone with its link (share it with a new joiner);
+# private code only as can_open says. The list and deleting are per person (identity.py).
 Who = Annotated[str, Depends(tenant)]
 
 
@@ -947,17 +1002,22 @@ def _mine(doc: dict[str, Any], who: str) -> bool:
 @limiter.limit("5/minute")
 async def index_repo(request: Request, body: RepoIn, svc: Code, who: Who) -> StreamingResponse:
     await asyncio.to_thread(svc.sweep)  # drop indexes nobody has opened for KEEP_DAYS days
+    return indexing(svc, who, svc.index(body.url), bad_zip="GitHub returned an invalid archive.")
+
+
+def indexing(svc: CodeService, who: str, run: AsyncIterator[dict[str, Any]], *, bad_zip: str) -> StreamingResponse:
+    """An index's progress as Server-Sent Events; the finished repository goes on the caller's list."""
 
     async def events() -> AsyncIterator[str]:
         try:
-            async for ev in svc.index(body.url):
+            async for ev in run:
                 if ev.get("event") == "done" and ev.get("repo", {}).get("id"):
                     add_tenant(svc, ev["repo"]["id"], who, reused=bool(ev.get("reused")))
                 yield sse(ev.pop("event"), ev)
         except HTTPException as exc:
             yield sse("error", exc.detail if isinstance(exc.detail, dict) else {"message": exc.detail})
         except zipfile.BadZipFile:
-            yield sse("error", {"message": "GitHub returned an invalid archive."})
+            yield sse("error", {"message": bad_zip})
         except httpx.HTTPError:
             yield sse("error", {"message": "Couldn't reach GitHub. Check the connection and try again."})
         except Exception as exc:  # noqa: BLE001
@@ -966,6 +1026,43 @@ async def index_repo(request: Request, body: RepoIn, svc: Code, who: Who) -> Str
     return StreamingResponse(
         events(), media_type="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"}
     )
+
+
+@router.get("/upload/rules")
+def upload_rules() -> dict[str, Any]:
+    """What the browser keeps from a zip before uploading it: the files CodeLens reads (code, docs, config), the few
+    small files the hand-over checks read whole, and every other path's name only. Served from the same constants
+    the server reads by, so the two never drift apart."""
+    return {
+        "max_upload_mb": upload_mb(),
+        "code_ext": sorted(CODE_EXT),
+        "skip_dirs": sorted(SKIP_DIRS),
+        "skip_parts": sorted(readiness_report.SKIP_PARTS),
+        "skip_files": SKIP_FILES.pattern,
+        "meta_file": readiness_report.META_FILE.pattern.removeprefix("(?i)"),  # case-insensitive: the browser adds "i"
+        "max_file_kb": MAX_FILE_KB,
+        "max_meta_kb": readiness_report.MAX_META_KB,
+        "max_paths": readiness_report.MAX_PATHS,
+    }
+
+
+@router.post("/upload")
+@limiter.limit("5/minute")
+async def upload_repo(request: Request, svc: Code, who: Who, name: str = "") -> StreamingResponse:
+    """A private repository as a zip (the raw request body; the browser trims it first). Progress comes back as the
+    same events as /repos."""
+    limit = upload_mb() * 1024 * 1024
+    if int(request.headers.get("content-length") or 0) > limit:
+        raise HTTPException(413, f"The trimmed archive is over {upload_mb()} MB, the most the online version takes.")
+    blob = bytearray()
+    async for part in request.stream():
+        blob += part
+        if len(blob) > limit:
+            raise HTTPException(
+                413, f"The trimmed archive is over {upload_mb()} MB, the most the online version takes."
+            )
+    await asyncio.to_thread(svc.sweep)
+    return indexing(svc, who, svc.index_upload(bytes(blob), name.strip()), bad_zip="That zip couldn't be read.")
 
 
 def add_tenant(svc: CodeService, repo_id: str, who: str, *, reused: bool) -> None:
@@ -1023,16 +1120,19 @@ def list_repos(svc: Code, who: Who) -> list[dict[str, Any]]:
 
 
 @router.get("/repos/{repo_id}")
-def get_repo(repo_id: str, svc: Code) -> dict[str, Any]:
-    doc = _repo(svc, repo_id)
+def get_repo(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
+    doc = _repo(svc, repo_id, request)
     svc.touch(doc)
-    return public(doc)
+    out = public(doc)
+    if doc.get("private") and caller(request) in (doc.get("tenants") or []):
+        out["share_key"] = doc.get("share_key")  # the owner's, to share the pack with a new joiner
+    return out
 
 
 @router.delete("/repos/{repo_id}", status_code=204)
-def delete_repo(repo_id: str, svc: Code, who: Who) -> None:
+def delete_repo(request: Request, repo_id: str, svc: Code, who: Who) -> None:
     """Only the person who indexed it can remove it (anyone else gets 404, as if it weren't there)."""
-    doc = _repo(svc, repo_id)
+    doc = _repo(svc, repo_id, request)
     if not _mine(doc, who):
         raise HTTPException(404, "Repository not indexed.")
     svc.delete(repo_id[:40])
@@ -1041,7 +1141,7 @@ def delete_repo(repo_id: str, svc: Code, who: Who) -> None:
 @router.post("/repos/{repo_id}/ask")
 @limiter.limit(rate_limit_value)
 async def ask(request: Request, repo_id: str, body: AskIn, svc: Code) -> dict[str, Any]:
-    repo = _repo(svc, repo_id)
+    repo = _repo(svc, repo_id, request)
     svc.touch(repo)
     try:
         return await svc.ask(repo, body.question)
@@ -1052,7 +1152,7 @@ async def ask(request: Request, repo_id: str, body: AskIn, svc: Code) -> dict[st
 @router.post("/repos/{repo_id}/tour")
 @limiter.limit(rate_limit_value)
 async def tour(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
-    repo = _repo(svc, repo_id)
+    repo = _repo(svc, repo_id, request)
     try:
         return await svc.tour(repo)
     except Exception as exc:  # noqa: BLE001
@@ -1062,7 +1162,7 @@ async def tour(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
 @router.post("/repos/{repo_id}/pack")
 @limiter.limit(rate_limit_value)
 async def pack(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
-    repo = _repo(svc, repo_id)
+    repo = _repo(svc, repo_id, request)
     svc.touch(repo)
     try:
         return await svc.pack(repo)
@@ -1074,7 +1174,7 @@ async def pack(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
 @limiter.limit(rate_limit_value)
 async def handover(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
     """A hand-over document to download and share (Markdown, and HTML to print or save as PDF)."""
-    repo = _repo(svc, repo_id)
+    repo = _repo(svc, repo_id, request)
     try:
         return await svc.handover(repo)
     except KeyError:
@@ -1086,7 +1186,7 @@ async def handover(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
 @router.get("/repos/{repo_id}/readiness")
 @limiter.limit("20/minute")
 async def readiness(request: Request, repo_id: str, svc: Code) -> dict[str, Any]:
-    repo = _repo(svc, repo_id)
+    repo = _repo(svc, repo_id, request)
     try:
         return await svc.readiness(repo)
     except KeyError as exc:
@@ -1094,8 +1194,10 @@ async def readiness(request: Request, repo_id: str, svc: Code) -> dict[str, Any]
 
 
 @router.get("/repos/{repo_id}/file")
-def file_snippet(repo_id: str, path: str, svc: Code, start: int = 1, end: int = 200) -> dict[str, Any]:
-    repo = _repo(svc, repo_id)
+def file_snippet(
+    request: Request, repo_id: str, path: str, svc: Code, start: int = 1, end: int = 200
+) -> dict[str, Any]:
+    repo = _repo(svc, repo_id, request)
     if path not in set(repo["files"]):  # only paths we indexed
         raise HTTPException(404, "File not in index.")
     return svc.snippet(repo["id"], path, max(1, start), min(max(start, end), start + 400))

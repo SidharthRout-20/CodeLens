@@ -23,7 +23,7 @@ from appcore.llm.chat import ChatLLM, build_llm
 from appcore.logs import configure_logging
 from appcore.security import SecurityHeadersMiddleware, limiter
 from appcore.settings import database_hint
-from codelens import metrics, paid, routerlog, service
+from codelens import github, metrics, paid, routerlog, service
 from codelens.service import CodeService
 from codelens.settings import CodeLensSettings, get_settings
 
@@ -70,7 +70,7 @@ def create_app(
         allow_origins=settings.allowed_origins,
         allow_origin_regex=settings.cors_origin_regex or None,
         allow_methods=["GET", "POST", "DELETE"],
-        allow_headers=["Content-Type", "Authorization", "X-Visitor"],
+        allow_headers=["Content-Type", "Authorization", "X-Visitor", "X-Pack-Key"],
         expose_headers=["Retry-After"],
         max_age=600,
     )
@@ -80,6 +80,7 @@ def create_app(
     app.include_router(service.router)
     app.include_router(routerlog.router)
     app.include_router(metrics.router)
+    app.include_router(github.router)  # private repositories through GitHub sign-in (off until configured)
 
     @app.get("/api/health")
     def health() -> dict[str, Any]:
