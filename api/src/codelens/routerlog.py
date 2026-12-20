@@ -25,6 +25,7 @@ written.
 
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
 import logging
 import re
@@ -127,6 +128,8 @@ def _totals(rows: list[dict[str, Any]]) -> dict[str, Any]:
         "input_tokens": tin,
         "output_tokens": tout,
         "usd": round(sum(float(r.get("usd") or 0) for r in rows), 4),
+        # What was really billed: only the paid lane's calls (paid.py). Groq's free tier bills nothing.
+        "billed_usd": round(sum(float(r.get("usd") or 0) for r in rows if r.get("lane") == "paid"), 4),
     }
 
 
@@ -247,8 +250,26 @@ def _llm_router(request: Request):  # noqa: ANN202
 
 @router.get("/stats")
 @limiter.limit("30/minute")
-def stats(request: Request, days: int = Query(7, ge=1, le=KEEP_DAYS)) -> dict[str, Any]:
-    return {"days": days, "kept_days": KEEP_DAYS, **summarize(_log(request).rows(days))}
+async def stats(request: Request, days: int = Query(7, ge=1, le=KEEP_DAYS)) -> dict[str, Any]:
+    rows = await asyncio.to_thread(_log(request).rows, days)
+    out = {"days": days, "kept_days": KEEP_DAYS, **summarize(rows)}
+    out["never_eligible"] = await _current_reasons(request, out["never_eligible"])
+    lane = getattr(request.app.state, "paid", None)
+    out["paid"] = await asyncio.to_thread(lane.view) if lane is not None else None
+    return out
+
+
+async def _current_reasons(request: Request, never: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """A logged reason is from the time of the call; a model Groq no longer lists says so now instead."""
+    router_ = _llm_router(request)
+    if router_ is None or not router_.configured:
+        return never
+    await router_.discover_models()  # cached for hours; free (no tokens)
+    out = []
+    for n in never:
+        ok, why = router_.catalog.available(n["model"])
+        out.append({**n, "reason": "no longer offered by Groq"} if not ok and "not listed" in why else n)
+    return out
 
 
 @router.get("/calls")

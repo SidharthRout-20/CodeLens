@@ -67,7 +67,7 @@ describe('the router page renders', async () => {
     tasks: [{ task: 'codelens.ask', calls: 1, models: { 'openai/gpt-oss-120b': 1 }, complexity: { STANDARD: 1 }, success_rate: 1, fallback_rate: 0, p50_ms: 900, p95_ms: 900, avg_input_tokens: 1200 }],
     ruled_out: [{ model: 'openai/gpt-oss-20b', reason: 'below the reasoning floor for a complex request', times: 2 }],
     fallback_chains: [{ chain: 'openai/gpt-oss-120b (rate_limit) → qwen/qwen3.8-27b', times: 1 }],
-    quota: [{ model: 'openai/gpt-oss-120b', at: '2026-12-18T17:00:00+00:00', limit: 1000, remaining: 120, resets_in_s: 3600 }],
+    quota: [{ model: 'openai/gpt-oss-120b', at: new Date().toISOString(), limit: 1000, remaining: 120, resets_in_s: 3600 }],
     per_day: [{ day: '2026-12-17', calls: 1, ok: 1, fallbacks: 0 }, { day: '2026-12-18', calls: 2, ok: 2, fallbacks: 1 }],
     recent: [call],
   }
@@ -82,6 +82,8 @@ describe('the router page renders', async () => {
   }
   it('stats with calls, and with none', () => {
     expect(renderToString(h(R.Stats, { stats }))).toContain('Running low')
+    const yesterday = { ...stats, quota: [{ ...stats.quota[0], at: new Date(Date.now() - 86_400_000).toISOString() }] }
+    expect(renderToString(h(R.Stats, { stats: yesterday }))).toContain('full again') // the daily reset has happened since
     expect(renderToString(h(R.Stats, { stats: { ...stats, total: { ...total, calls: 0 } } }))).toContain('No model calls')
   })
   it('a decision, the dry run and the model table', () => {
@@ -90,7 +92,7 @@ describe('the router page renders', async () => {
     expect(renderToString(h(R.Decision, { d }))).toContain('chosen')
     expect(() => renderToString(h(R.Preview, { policy }))).not.toThrow()
     const table = renderToString(h(R.Models, { policy }))
-    expect(table).toContain('Not on the free tier')
+    expect(table).toContain('Sales-only, not on the free tier')
     expect(table).toContain('Only for safety')
     expect(renderToString(h(R.Models, { policy: { provider: 'anthropic', routed: false } }))).toContain('anthropic')
   })
@@ -166,5 +168,25 @@ describe('the owner\'s funnel page', () => {
   })
   it('asks for the key first', () => {
     expect(renderToString(h(Metrics.Unlock, { error: null, onKey: () => {} }))).toContain('Owner only')
+  })
+})
+
+describe('the router page tells the truth about models', () => {
+  it('each model that cannot be chosen gives its real reason', () => {
+    const base = { listed: true, known: true, free_tier: true, general_purpose: true, roles: [], availability: 'listed and active' }
+    expect(Router.notChosen({ ...base, listed: false, free_tier: null })).toBe('No longer offered by Groq')
+    expect(Router.notChosen({ ...base, known: false, free_tier: null })).toBe('Not checked: capabilities unknown')
+    expect(Router.notChosen({ ...base, free_tier: null })).toBe('Sales-only, not on the free tier')
+    expect(Router.notChosen({ ...base, general_purpose: false, roles: ['safety'] })).toBe('Only for safety')
+  })
+  const paid = { on: true, has_key: true, cap_usd: 5, usd: 1.25, calls: 3, over_budget: 0, errors: 0,
+    models: { 'claude-sonnet-5-5': { calls: 2, usd: 1 }, 'claude-haiku-5-5': { calls: 1, usd: 0.25 } },
+    rule: [{ model: 'claude-haiku-5-5', name: 'Claude Haiku 5.5', when: 'up to 3,000 lines of code in one language' }] }
+  it('the paid experiment shows the spend against the cap and how the model is picked', () => {
+    const html = renderToString(h(Router.PaidExperiment, { paid }))
+    for (const text of ['A little paid experiment', 'On standby', '$<!-- -->1.25<!-- --> of $<!-- -->5.00', 'Claude Sonnet 5.5 2', 'Claude Haiku 5.5', 'No investors were harmed']) expect(html).toContain(text)
+  })
+  it('without a key it says Claude is on the bench', () => {
+    expect(renderToString(h(Router.PaidExperiment, { paid: { ...paid, on: false, has_key: false, calls: 0, models: {} } }))).toContain('still on the bench')
   })
 })

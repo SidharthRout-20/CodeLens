@@ -110,9 +110,18 @@ class FakeAccounts:
         return token[5:]
 
 
+@pytest.fixture(autouse=True)
+def _no_paid_calls(monkeypatch):
+    """No test reaches Anthropic: the paid lane (paid.py) is off unless a test gives it a key and a fake client."""
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", "CODELENS_CLAUDE_MONTHLY_USD"):
+        monkeypatch.delenv(name, raising=False)
+
+
 @pytest.fixture
 def settings(tmp_path) -> CodeLensSettings:
-    return CodeLensSettings(_env_file=None, environment="test", data_dir=tmp_path / "data", admin_api_key=None)
+    return CodeLensSettings(
+        _env_file=None, environment="test", data_dir=tmp_path / "data", admin_api_key=None, anthropic_api_key=None
+    )
 
 
 @pytest.fixture

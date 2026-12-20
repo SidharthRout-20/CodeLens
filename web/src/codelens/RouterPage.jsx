@@ -9,7 +9,7 @@
  * Charts: one series each (one blue, --viz-1, validated on both surfaces), values written beside every bar, status
  * colours only with an icon and a word.
  */
-import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleX, Gauge, Route as RouteIcon, Scale, Search, Sparkles, Undo2 } from 'lucide-react'
+import { ArrowLeft, Check, ChevronDown, CircleAlert, CircleCheck, CircleX, Coffee, FlaskConical, Gauge, Route as RouteIcon, Scale, Search, Sparkles, Undo2 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { navigate } from '@appcore/web/router'
 import { Card, ErrorNote, inputClass, Spinner } from '@appcore/web/ui'
@@ -28,14 +28,15 @@ const STEPS = [
   { icon: Search, title: 'Classify', text: 'What the request needs: how much reasoning, whether it must return JSON, how long it is. Worked out from the task and its size, never by asking a model.' },
   { icon: CircleX, title: 'Rule out', text: "Hard rules, never traded off: free-tier only, the right capabilities, enough context, quota left, and a minimum reasoning level for the task." },
   { icon: Scale, title: 'Score', text: 'The smallest model that is good enough wins, so the big one keeps its quota. Production models beat previews; faster and less-used ones get a small bonus.' },
-  { icon: Undo2, title: 'Call, then fall back', text: 'If the chosen model is rate-limited or fails, the next eligible one takes over. Never a weaker model than the task needs, never a paid one.' },
+  { icon: Undo2, title: 'Call, then fall back', text: 'If the chosen model is rate-limited or fails, the next eligible one takes over. Never a weaker model than the task needs, and nothing paid, except the little experiment further down.' },
 ]
 
 // ── formatting ─────────────────────────────────────────────────────────────────
 const pct = (x) => (x == null ? '—' : `${Math.round(x * 100)}%`)
 const ms = (x) => (x == null ? '—' : x >= 1000 ? `${(x / 1000).toFixed(1)} s` : `${x} ms`)
 const num = (n) => (n == null ? '—' : n >= 10000 ? `${(n / 1000).toFixed(n >= 100000 ? 0 : 1)}k` : n.toLocaleString())
-const short = (model) => (model || '—').replace(/^openai\//, '').replace(/^qwen\//, '')
+const CLAUDE = { 'claude-haiku-5-5': 'Claude Haiku 5.5', 'claude-sonnet-5-5': 'Claude Sonnet 5.5', 'claude-opus-5-5': 'Claude Opus 5.5' }
+const short = (model) => CLAUDE[model] ?? (model || '—').replace(/^openai\//, '').replace(/^qwen\//, '')
 const when = (iso) => (iso ? new Date(iso).toLocaleString([], { month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '')
 const taskName = (t) => ({ 'codelens.ask': 'Answer a question', 'codelens.pack': 'Write the onboarding pack', 'codelens.tour': 'Plan the reading tour' })[t] ?? t
 
@@ -88,7 +89,7 @@ export default function RouterPage() {
       {policy && <Preview policy={policy} />}
       {policy && <Models policy={policy} />}
       <p className="text-center text-[12px] text-ink-500">
-        Kept for {stats?.kept_days ?? 30} days. Metadata only: never the prompt, the answer, or who asked. Quota numbers are what Groq last reported. Cost is what the same calls would cost at list price; Groq's free tier bills nothing.
+        Kept for {stats?.kept_days ?? 30} days. Metadata only: never the prompt, the answer, or who asked. Quota numbers are what Groq last reported. Cost is what the same calls would cost at list price. Groq's free tier bills nothing; only the paid experiment's Claude calls are billed.
       </p>
     </div>
   )
@@ -98,10 +99,13 @@ function Stats({ stats }) {
   const t = stats.total
   if (!t.calls)
     return (
-      <Card className="text-center">
-        <p className="text-[15px] font-semibold text-white">No model calls in this window yet.</p>
-        <p className="mt-1 text-[13.5px] text-ink-400">Build an onboarding pack or ask a question, and each call shows up here with the reason its model was picked.</p>
-      </Card>
+      <>
+        <Card className="text-center">
+          <p className="text-[15px] font-semibold text-white">No model calls in this window yet.</p>
+          <p className="mt-1 text-[13.5px] text-ink-400">Build an onboarding pack or ask a question, and each call shows up here with the reason its model was picked.</p>
+        </Card>
+        <PaidExperiment paid={stats.paid} />
+      </>
     )
   return (
     <>
@@ -136,6 +140,7 @@ function Stats({ stats }) {
       <Section title="Free-tier quota left" lead="Daily requests each model still had, as Groq last reported it. Below 20% the router starts saving it for more important work.">
         <Quota rows={stats.quota} />
       </Section>
+      <PaidExperiment paid={stats.paid} />
       <Section title="Recent decisions" lead="Open one to see every model's score and why the others lost.">
         <Recent calls={stats.recent} />
       </Section>
@@ -150,7 +155,7 @@ function Tiles({ total: t }) {
     { label: 'First choice served it', value: pct(t.first_choice_rate), note: `fallback in ${pct(t.fallback_rate)} of calls` },
     { label: 'Response time', value: ms(t.p50_ms), note: `typical (p50) · slowest 5%: ${ms(t.p95_ms)}` },
     { label: 'Tokens', value: num(t.input_tokens + t.output_tokens), note: `${num(t.input_tokens)} in · ${num(t.output_tokens)} out` },
-    { label: 'At list price', value: `$${(t.usd ?? 0).toFixed(t.usd >= 1 ? 2 : 4)}`, note: '$0 billed on the free tier' },
+    { label: 'At list price', value: `$${(t.usd ?? 0).toFixed(t.usd >= 1 ? 2 : 4)}`, note: t.billed_usd ? `$${t.billed_usd.toFixed(2)} billed: the paid experiment` : '$0 billed on the free tier' },
   ]
   return (
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-3 lg:grid-cols-6">
@@ -271,21 +276,24 @@ function RuleOutList({ rows }) {
 }
 
 function Quota({ rows }) {
+  const [now] = useState(() => Date.now())
   if (!rows.length) return <p className="text-[13px] text-ink-400">Groq hasn't reported quota numbers in this window.</p>
   return (
     <ul className="grid gap-3 sm:grid-cols-2">
       {rows.map((q) => {
-        const share = q.limit ? q.remaining / q.limit : null
+        const resetAt = q.resets_in_s ? new Date(q.at).getTime() + q.resets_in_s * 1000 : null
+        const reset = resetAt != null && resetAt <= now // Groq's daily window has rolled over since it last reported
+        const share = q.limit ? (reset ? 1 : q.remaining / q.limit) : null
         const low = share != null && share < 0.2
         return (
           <li key={q.model}>
             <div className="flex items-baseline justify-between gap-2 text-[13px]">
               <span className="truncate text-white" title={q.model}>{short(q.model)}</span>
-              <span className="shrink-0 text-ink-300 tabular-nums">{num(q.remaining)} of {num(q.limit)} left</span>
+              <span className="shrink-0 text-ink-300 tabular-nums">{num(reset ? q.limit : q.remaining)} of {num(q.limit)} left</span>
             </div>
             <div className="mt-1 flex items-center"><Bar share={share ?? 0} tip={`as of ${when(q.at)}`} /></div>
             <p className="mt-0.5 flex items-center gap-1 text-[11.5px] text-ink-500">
-              {low ? <><CircleAlert className="size-3.5 text-[var(--viz-warn)]" /> Running low: saved for the most important requests.</> : <>as of {when(q.at)}{q.resets_in_s ? ` · resets in about ${Math.ceil(q.resets_in_s / 3600)} h` : ''}</>}
+              {reset ? <>reset at {when(new Date(resetAt).toISOString())}: full again</> : low ? <><CircleAlert className="size-3.5 text-[var(--viz-warn)]" /> Running low: saved for the most important requests.</> : <>as of {when(q.at)}{q.resets_in_s ? ` · resets in about ${Math.ceil(q.resets_in_s / 3600)} h` : ''}</>}
             </p>
           </li>
         )
@@ -419,6 +427,55 @@ function Preview({ policy }) {
   )
 }
 
+// Why a model can't be chosen, most decisive reason first: gone from Groq, never checked, sales-only, specialised.
+function notChosen(m) {
+  if (m.listed === false) return 'No longer offered by Groq'
+  if (m.known === false) return 'Not checked: capabilities unknown'
+  if (m.free_tier !== true) return 'Sales-only, not on the free tier'
+  if (!m.general_purpose) return `Only for ${(m.roles || []).join(', ')}`
+  return m.availability
+}
+
+// The little paid experiment (api: paid.py): Claude as overflow when the free tier runs out, within a monthly cap.
+function PaidExperiment({ paid }) {
+  if (!paid) return null
+  const share = paid.cap_usd ? Math.min(1, paid.usd / paid.cap_usd) : 0
+  const models = Object.entries(paid.models || {}).sort((a, b) => b[1].calls - a[1].calls)
+  return (
+    <Section title="A little paid experiment" lead="When the free models run out of breath, Claude steps in, paid for out of pocket until CodeLens can pay its own way.">
+      <p className="flex items-center gap-1.5 text-[13px] text-ink-200">
+        {paid.on
+          ? <><FlaskConical className="size-4 text-[var(--viz-good)]" aria-hidden="true" /> On standby: only when Groq's free tier says "come back later".</>
+          : <><Coffee className="size-4 text-ink-400" aria-hidden="true" /> Off: {paid.has_key ? 'the budget is set to $0.' : 'no Anthropic key on this server yet, so Claude is still on the bench.'}</>}
+      </p>
+      <div className="mt-3 grid gap-4 lg:grid-cols-2">
+        <div>
+          <div className="flex items-baseline justify-between gap-2 text-[13px]">
+            <span className="text-white">This month</span>
+            <span className="text-ink-300 tabular-nums">${(paid.usd ?? 0).toFixed(2)} of ${(paid.cap_usd ?? 0).toFixed(2)}</span>
+          </div>
+          <div className="mt-1 flex items-center"><Bar share={share} tip={`${num(paid.calls)} calls this month`} /></div>
+          <p className="mt-1 text-[12px] text-ink-500">
+            {paid.calls ? `${num(paid.calls)} ${paid.calls === 1 ? 'call' : 'calls'} served` : 'No calls yet: the free tier has kept up so far'}
+            {models.length ? ` · ${models.map(([m, x]) => `${short(m)} ${x.calls}`).join(' · ')}` : ''}
+            {paid.over_budget ? ` · the budget said no ${num(paid.over_budget)}×` : ''}
+            {paid.errors ? ` · Claude failed ${num(paid.errors)}× (those visitors got the countdown)` : ''}
+          </p>
+        </div>
+        <div>
+          <p className="text-[13px] text-white">Which Claude: picked by the repository</p>
+          <ul className="mt-1 space-y-1 text-[12.5px]">
+            {(paid.rule || []).map((r) => (
+              <li key={r.model} className="flex justify-between gap-3"><span className="shrink-0 text-ink-200">{r.name}</span><span className="min-w-0 text-right text-ink-400">{r.when}</span></li>
+            ))}
+          </ul>
+        </div>
+      </div>
+      <p className="mt-3 text-[12px] text-ink-500">Once the ${(paid.cap_usd ?? 0).toFixed(0)} is spent, Claude clocks out until next month and you get the usual countdown. Priced at Anthropic's list prices, metered per call. No investors were harmed in this experiment.</p>
+    </Section>
+  )
+}
+
 function Models({ policy }) {
   if (!policy.routed) return <Card><p className="text-[13.5px] text-ink-300">This server isn't using the router (its AI provider is {policy.provider}).</p></Card>
   const chat = (policy.models || []).filter((m) => m.endpoint === 'chat' || m.endpoint == null)
@@ -437,7 +494,7 @@ function Models({ policy }) {
                 <td className="py-2 pr-3 text-white">{m.id}</td>
                 <td className="pr-3">
                   {eligible(m) ? <span className="inline-flex items-center gap-1"><CircleCheck className="size-3.5 text-[var(--viz-good)]" /> Yes</span>
-                    : <span className="inline-flex items-start gap-1 text-ink-400"><CircleX className="mt-0.5 size-3.5 shrink-0 text-ink-500" /> {m.free_tier !== true ? 'Not on the free tier' : !m.general_purpose ? `Only for ${m.roles.join(', ')}` : m.availability}</span>}
+                    : <span className="inline-flex items-start gap-1 text-ink-400"><CircleX className="mt-0.5 size-3.5 shrink-0 text-ink-500" /> {notChosen(m)}</span>}
                 </td>
                 <td className="pr-3 tabular-nums">{m.tier ? `${m.tier} of 4` : '—'}</td>
                 <td className="pr-3 tabular-nums">{m.context_window ? `${Math.round(m.context_window / 1024)}k` : '—'}</td>
@@ -462,4 +519,4 @@ function Section({ title, lead, children }) {
   )
 }
 
-export const __test__ = { Stats, Decision, Preview, Models, Tiles, fillDays }
+export const __test__ = { Stats, Decision, Preview, Models, Tiles, PaidExperiment, notChosen, fillDays }

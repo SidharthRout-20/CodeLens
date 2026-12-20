@@ -23,7 +23,7 @@ from appcore.llm.chat import ChatLLM, build_llm
 from appcore.logs import configure_logging
 from appcore.security import SecurityHeadersMiddleware, limiter
 from appcore.settings import database_hint
-from codelens import metrics, routerlog, service
+from codelens import metrics, paid, routerlog, service
 from codelens.service import CodeService
 from codelens.settings import CodeLensSettings, get_settings
 
@@ -37,11 +37,14 @@ def create_app(
     configure_logging(settings.log_level)
     security.use_settings(lambda: settings)
 
+    store = DocStore(settings.data_dir / "codelens.sqlite3", settings.db_url)
+    # The little paid experiment: Claude serves what the free tier can't, within a monthly budget (paid.py).
+    lane = paid.PaidLane(store, settings)
     llm: dict[str, ChatLLM] = {}
 
     def get_llm() -> ChatLLM:  # built on first use, so the service starts without an API key
         if "llm" not in llm:
-            llm["llm"] = llm_factory(settings)
+            llm["llm"] = paid.OverflowLLM(llm_factory(settings), lane)
         return llm["llm"]
 
     if embedder is None:
@@ -53,7 +56,7 @@ def create_app(
 
     app = FastAPI(title="CodeLens API", version="1.0.0", docs_url=None if settings.is_production else "/docs")
     app.state.settings = settings
-    store = DocStore(settings.data_dir / "codelens.sqlite3", settings.db_url)
+    app.state.paid = lane
     app.state.code = CodeService(store, get_llm, embedder)
     # Every routed model call is kept with the reason it chose that model (routerlog.py: the router observatory).
     app.state.router_log = routerlog.RouterLog(store)

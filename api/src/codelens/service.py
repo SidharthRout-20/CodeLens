@@ -49,6 +49,7 @@ from appcore.docstore import DocStore, new_id, now_iso
 from appcore.llm import NoCompatibleModelError
 from appcore.security import limiter, rate_limit_value
 from codelens import handover as handover_doc
+from codelens import paid
 from codelens import readiness as readiness_report
 from codelens.identity import OWNER, account, browser, tenant
 from codelens.search import reciprocal_rank_fusion, tokenize
@@ -769,12 +770,13 @@ class CodeService:
             f"[{n}] {h['path']} L{h['start']}-{h['end']} ({h['symbol'] or 'block'})\n```\n{focus(h['text'], question)}\n```"
             for n, h in enumerate(hits, start=1)
         )
-        answer = await ask_text(
-            self.get_llm,
-            ASK_SYSTEM,
-            f"REPOSITORY: {repo['owner']}/{repo['name']}\n\n{context}\n\nQUESTION: {question}",
-            task="codelens.ask",
-        )
+        with paid.reading(repo):  # if the free tier is out, Claude's model is picked from this repository
+            answer = await ask_text(
+                self.get_llm,
+                ASK_SYSTEM,
+                f"REPOSITORY: {repo['owner']}/{repo['name']}\n\n{context}\n\nQUESTION: {question}",
+                task="codelens.ask",
+            )
         return {"answer": answer.strip(), "sources": [{"n": n, **h} for n, h in enumerate(hits, start=1)]}
 
     async def tour(self, repo: dict[str, Any]) -> dict[str, Any]:
@@ -790,7 +792,8 @@ class CodeService:
             f"REPO: {repo['owner']}/{repo['name']}  LANGUAGES: {repo['languages']}\n\nREADME:\n{clip(repo.get('readme') or '(none)', 3500)}\n\n"
             f"FILES ({len(files)}):\n" + "\n".join(files[:250]) + "\n\nMOST CONNECTED FILES:\n" + "\n".join(central)
         )
-        tour = await ask_json(self.get_llm, TOUR_SYSTEM, prompt, Tour, task="codelens.tour")
+        with paid.reading(repo):
+            tour = await ask_json(self.get_llm, TOUR_SYSTEM, prompt, Tour, task="codelens.tour")
         steps = [s for s in tour.steps if s.path in set(files)] or tour.steps  # drop hallucinated paths
         result = {"overview": tour.overview, "steps": [s.model_dump() for s in steps]}
         self.db.patch("repos", repo["id"], {"tour": result})
@@ -812,7 +815,8 @@ class CodeService:
             f"README:\n{clip(repo.get('readme') or '(none)', 5000)}\n\n"
             f"FILES ({len(files)}):\n" + "\n".join(files[:300]) + "\n\nMOST CONNECTED FILES:\n" + "\n".join(central)
         )
-        raw = await ask_json(self.get_llm, PACK_SYSTEM, prompt, Pack, task="codelens.pack")
+        with paid.reading(repo):
+            raw = await ask_json(self.get_llm, PACK_SYSTEM, prompt, Pack, task="codelens.pack")
         known = set(files)
         readme = repo.get("readme") or ""
 
