@@ -8,6 +8,19 @@
     <meta name="theme-color" content="#0b0d14" />
     <script src="/theme-init.js"></script>
     <title>CodeLens · Onboard onto any codebase</title>
+    <!-- Link previews (LinkedIn, X, Slack, WhatsApp). Crawlers don't run JavaScript, so these are static and every
+         address shows the same card. The image needs a full address: change the og:image address if the domain changes.
+         No og:url on purpose, so a shared pack link opens that pack, not the start page. -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="CodeLens" />
+    <meta property="og:title" content="CodeLens · Onboard onto any codebase in a week" />
+    <meta property="og:description" content="Paste a public GitHub repo. Get a reading path, a first-week plan and answers that cite the file and line. Free, no sign-up." />
+    <meta property="og:image" content="https://codelens-one-tawny.vercel.app/og-codelens.png" />
+    <meta property="og:image:type" content="image/png" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="627" />
+    <meta property="og:image:alt" content="CodeLens: New to a codebase? Skip the KT sessions. Beside it, a reading path CodeLens made for expressjs/morgan." />
+    <meta name="twitter:card" content="summary_large_image" />
   </head>
   <body>
     <div id="root"></div>
