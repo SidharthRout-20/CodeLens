@@ -1001,12 +1001,17 @@ function Ask({ repo, pack, open }) {
   )
 }
 
-// The excerpts to show under an answer without a click: the ones it cites ([n]), else the best-ranked ones it was
-// given. Every answer then names files and lines, even when the model forgot to cite.
+// The excerpts to show under an answer without a click, so every answer names files and lines even when the model
+// forgot to cite: the ones it cites ([n]); else excerpts of files the answer names, then code before docs.
+const DOC = /\.(md|mdx|rst|txt|adoc)$|(^|\/)(LICENSE|CHANGELOG|HISTORY)[^/]*$/i
 function keySources(answer, sources = [], max = 3) {
-  const cited = new Set([...String(answer || '').matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))
+  const text = String(answer || '')
+  const cited = new Set([...text.matchAll(/\[(\d+)\]/g)].map((m) => Number(m[1])))
   const pick = sources.filter((s) => cited.has(s.n))
-  return { cited: pick.length > 0, list: (pick.length ? pick : sources).slice(0, max) }
+  if (pick.length) return { cited: true, list: pick.slice(0, max) }
+  const named = (s) => text.includes(s.path) || text.includes(s.path.split('/').pop())
+  const rank = (s) => (named(s) ? 0 : DOC.test(s.path) ? 2 : 1)
+  return { cited: false, list: [...sources].sort((x, y) => rank(x) - rank(y) || x.n - y.n).slice(0, max) }
 }
 
 function AnswerBlock({ repo, t, open }) {

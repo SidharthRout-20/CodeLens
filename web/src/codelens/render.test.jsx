@@ -195,7 +195,11 @@ describe('every answer names files and lines', () => {
   const sources = [1, 2, 3, 4, 5].map((n) => ({ n, path: `src/f${n}.js`, start: n * 10, end: n * 10 + 9 }))
   it('shows what the answer cites, or else the best-ranked excerpts it was given', () => {
     expect(C.keySources('Formatting lives in f4 [4] and f2 [2][4].', sources)).toEqual({ cited: true, list: [sources[1], sources[3]] })
-    expect(C.keySources('The formatter is in index.js.', sources)).toEqual({ cited: false, list: sources.slice(0, 3) })
+    expect(C.keySources('Nothing cited here.', sources)).toEqual({ cited: false, list: sources.slice(0, 3) })
+    // The morgan case: README and HISTORY ranked first, the answer is about index.js.
+    const morgan = [{ n: 1, path: 'README.md', start: 1, end: 120 }, { n: 2, path: 'HISTORY.md', start: 181, end: 240 },
+      { n: 3, path: 'test/morgan.js', start: 1, end: 60 }, { n: 4, path: 'index.js', start: 88, end: 131 }, { n: 5, path: 'index.js', start: 145, end: 215 }]
+    expect(C.keySources('formatLine is chosen in index.js.', morgan).list.map((s) => s.n)).toEqual([4, 5, 3]) // named file, then code, then docs
     expect(C.keySources('Nothing found.', [])).toEqual({ cited: false, list: [] })
   })
 })
