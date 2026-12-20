@@ -230,16 +230,19 @@ function Start() {
             Build the onboarding pack <ArrowRight className="size-4" />
           </button>
         </form>
-        <p className="mt-3 flex flex-wrap items-center gap-2 text-[12.5px] text-ink-500">
-          No repo handy? Try one:
-          {EXAMPLES.map((x) => (
-            <button key={x.url} type="button" className="chip" title={`${x.lang}: ${x.what}${ready[x.url] ? ' · ready, opens instantly' : ''}`} onClick={() => tryExample(x)}>
-              {ready[x.url] && <span aria-hidden className="size-1.5 rounded-full bg-emerald-400" />}
-              {x.url.replace('https://github.com/', '')} <span className="text-ink-500">· {x.lang}</span>
-              {ready[x.url] && <span className="sr-only">(ready)</span>}
-            </button>
-          ))}
-        </p>
+        <div className="mt-4">
+          <p className="text-[12.5px] text-ink-500">No repo handy? Try one:</p>
+          {/* Label on its own line, examples in equal columns: they never wrap unevenly (3 across, 1 per row on phones). */}
+          <div className="mt-2 grid gap-2 sm:grid-cols-3">
+            {EXAMPLES.map((x) => (
+              <button key={x.url} type="button" className="chip w-full justify-center !py-1.5 !text-[12px]" title={`${x.lang}: ${x.what}${ready[x.url] ? ' · ready, opens instantly' : ''}`} onClick={() => tryExample(x)}>
+                {ready[x.url] && <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-emerald-400" />}
+                <span className="truncate">{x.url.replace('https://github.com/', '')}</span> <span className="shrink-0 text-ink-500">· {x.lang}</span>
+                {ready[x.url] && <span className="sr-only">(ready)</span>}
+              </button>
+            ))}
+          </div>
+        </div>
         {error?.retryAfter ? (
           <LimitNote key={error.text} message={error.text} retryAfter={error.retryAfter} onRetry={url.trim() ? () => void build(url) : undefined}>
             {readyExamples.length > 0 && (
